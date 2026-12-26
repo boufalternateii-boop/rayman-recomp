@@ -1,0 +1,117 @@
+# Rayman (USA, SLUS-00005). Your own disc is read when building and is never part of this repository.
+
+[game]
+name = "Rayman"
+id = "SLUS-00005"
+players = 1
+exe = "disc/SLUS-000.05"
+disc = "disc/Rayman (USA).cue"
+load_address = "0x80125000"
+entry_pc = "0x801ABCE0"
+text_size = "0x000AA800"
+stack_base = "0x801FFFF0"
+
+# Digests are for data Track 01 (first BINARY FILE / TRACK 01).
+[prepare_disc]
+out_dir = "disc"
+bin_name = "Rayman (USA).bin"
+cue_name = "Rayman (USA).cue"
+boot_exe = "SLUS-000.05"
+known_sizes = [616856688]
+known_md5 = [
+  "61a836f13f7d5040c3d0140a4b6dd000",
+]
+known_sha1 = [
+  "01b89bed7bbb173ea9bbaf6ff1c5e501d791e669",
+]
+known_crc32 = [
+  "8c79d519",
+]
+
+[recompiler]
+seeds = "seeds/ghidra_funcs.txt"
+out_dir = "build/generated/game"
+strict = true
+# Entry points used by the widescreen and in-between frame features.
+mod_function_entry_funcs = [
+  "0x80137A58", # DRAW_MAP
+  "0x8013733C", # PS1_DisplayFondSprites
+  "0x8013613C", # FUN_8013613c
+  "0x80135D5C", # FUN_80135d5c
+  "0x80136340", # FUN_80136340
+  "0x801366AC", # FUN_801366ac
+  "0x80137CC8", # FUN_80137cc8
+  "0x80138718", # FUN_80138718
+  "0x80138B84", # FUN_80138b84
+  "0x8013A49C", # display2
+  "0x801397F4", # PS1_DrawColoredSprite
+  "0x80139B40", # PS1_DrawSprite
+  "0x80139B70", # PS1_DrawScaledSprite
+  "0x80139F04", # PS1_DrawRay
+  "0x8013A454", # display_sprite
+  "0x8013C2BC", # DISPLAY_ALL_OBJECTS
+  "0x8013AB14", # DISPLAY_FIXE
+  "0x8013D21C", # DISPLAY_BLACKBOX
+  "0x80150114", # in_action_zone
+  "0x8014E4E4", # DO_SCROLL
+  "0x801802E0", # SYNCHRO_LOOP
+  "0x8012F628", # DO_MAIN_LOOP
+  "0x801A03C4", # PS1_InitDisplay
+  "0x8013E238", # CLRSCR
+  "0x80135930", # PS1_LoadFond
+  "0x8013B544", # display_flocons_behind
+  "0x8013BBD0", # display_flocons_before
+  "0x8015FC88", # init_flocons
+  "0x801BD69C", # PutDispEnv
+  "0x801BD57C", # PutDrawEnv
+  "0x801BD524", # DrawOTag
+  "0x801BD330", # LoadImage
+  "0x801BD3A8", # MoveImage
+  "0x801BD2E0", # ClearImage
+  "0x801B9448", # VSync
+  "0x8012D4C0", # PS1_RollUpTransition
+  "0x8012ED60", # DO_AFFICHE_PAUSE
+  "0x8013A7B8", # DISPLAY_CLING
+  "0x8019B300", # DO_DARK2_AFFICHE_TEXT
+  "0x8013A880", # display_bar_boss
+  "0x8013E520", # DISPLAY_TEXT_FEE
+  "0x8013F1D8", # display_time
+  "0x8013E408", # display_grp_stars
+  "0x8013BF40", # display_pix_gerbes
+  "0x8019F3A0", # PS1_CheckPauseAndCheatInputs
+  "0x8012F590", # DO_GROS_MOTEUR_NORMAL
+  "0x80169564", # PS1_LightningLoop
+  "0x80169E50", # PS1_DO_PICTURE_IN_PICTURE
+]
+mod_instruction_sites = ["0x8013A520"] # display2: sprite reach
+
+[runtime]
+window_title = "Rayman Recompiled"
+memcard_dir = "saves"
+openbios = true
+bios_hle = true
+debug_port = 4370
+overlay_cache = true
+
+[video]
+antialiasing = false        # nearest-neighbour scaling
+antialiasing_mode = "off"
+texture_filtering = "nearest"
+render_thread = true  # in-between images are drawn and timed off the game thread
+present_thread = true
+renderer = "opengl"
+aspect_ratio = "4:3"
+
+[controller]
+default_mode = "digital"
+
+# Online mount gate: digests + track count + optional TOC fingerprint
+# (see docs/NETPLAY.md).
+[netplay]
+require_cue = true
+required_tracks = 51
+required_disc_fp = "7d7f116bb84b85d69a61214100970b6eeee31e8e284f3d640949373e7b9d7ee3"
+
+[widescreen]
+full_2d = true
+clear_reveal = true

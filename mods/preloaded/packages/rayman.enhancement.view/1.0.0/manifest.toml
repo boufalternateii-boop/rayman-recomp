@@ -1,0 +1,79 @@
+format_version = 5
+id = "rayman.enhancement.view"
+version = "1.0.0"
+name = "Widescreen and Frame Interpolation"
+description = "Shows more of each level instead of stretching it, and adds in-between images for displays faster than 60 Hz. Game speed, physics and difficulty are unchanged."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "SLUS-00005"
+
+[[feature]]
+id = "view"
+name = "Widescreen and Frame Interpolation"
+description = "Levels use the wider view. Menus, the world map and videos stay 4:3."
+group = "Display"
+default_enabled = true
+
+[[option]]
+feature = "view"
+id = "aspect"
+label = "Aspect"
+description = "Fit to screen follows the window, from 4:3 up to 21:9."
+group = "Display"
+type = "choice"
+default = "adaptive"
+
+[[option.choice]]
+value = "adaptive"
+label = "Fit to screen"
+
+[[option.choice]]
+value = "16:9"
+label = "16:9"
+
+[[option.choice]]
+value = "21:9"
+label = "21:9"
+
+[[option.choice]]
+value = "4:3"
+label = "4:3 (original)"
+
+[[option]]
+feature = "view"
+id = "frame-rate"
+label = "Frame interpolation"
+description = "Draws extra images between the game's own 60 per second. Needs OpenGL."
+group = "Display"
+type = "choice"
+default = "display"
+
+[[option.choice]]
+value = "display"
+label = "Display refresh rate"
+
+[[option.choice]]
+value = "240"
+label = "240"
+
+[[option.choice]]
+value = "165"
+label = "165"
+
+[[option.choice]]
+value = "144"
+label = "144"
+
+[[option.choice]]
+value = "120"
+label = "120"
+
+[[option.choice]]
+value = "off"
+label = "Off (original 60)"
+
+[[plugin]]
+feature = "view"
+id = "rayman.view"

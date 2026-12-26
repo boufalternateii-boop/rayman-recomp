@@ -1,0 +1,27 @@
+# Fetched or built
+/psxrecomp/
+/recomp-ui/
+/*.partial/
+/tools/
+/build/
+/game/
+/generated/
+
+# Never commit game data
+/disc/
+/saves/
+*.bin
+*.cue
+*.iso
+*.chd
+*.img
+*.exe
+*.mcd
+*.mcr
+*.pst
+*.psxrpl
+SLUS-000.*
+/launcher/*
+!/launcher/theme.ini
+!/launcher/make-text.ps1
+!/launcher/text/

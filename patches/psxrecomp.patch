@@ -1,0 +1,145 @@
+diff --git a/cmake/PsxTitle.cmake b/cmake/PsxTitle.cmake
+index d6a81d7..c2a950e 100644
+--- a/cmake/PsxTitle.cmake
++++ b/cmake/PsxTitle.cmake
+@@ -145,6 +145,9 @@ function(_psxrecomp_add_title_target manifest)
+         MAX_PLAYERS "${PSXT_PLAYERS}"
+         VERSION_FILE "${CMAKE_CURRENT_SOURCE_DIR}/${PSXT_VERSION_FILE}"
+         LAUNCHER_BOXART "${_cover}"
++        LAUNCHER_BRAND "${PSX_TITLE_LAUNCHER_BRAND}"
++        LAUNCHER_THEME "${PSX_TITLE_LAUNCHER_THEME}"
++        LAUNCHER_FONT "${PSX_TITLE_LAUNCHER_FONT}"
+         APP_ICON "${_icon}"
+         PRELOADED_MODS_DIR "${_mods}"
+         NETPLAY_LOBBY_URL "${PSXT_LOBBY_URL}"
+diff --git a/runtime/include/presentation_gpu.h b/runtime/include/presentation_gpu.h
+index 0293dca..deaf7d4 100644
+--- a/runtime/include/presentation_gpu.h
++++ b/runtime/include/presentation_gpu.h
+@@ -27,6 +27,10 @@ typedef struct PsxPresentationMaterial {
+  * A successful snapshot owns one reference; release every acquired reference.
+  * Handles cannot revive after eviction or context recreation. */
+ uint64_t psx_presentation_gpu_snapshot(void);
++/* Retain a 1024x512 native-word texture supplied by the title, for art that
++ * never enters VRAM as a texture. Same ownership and failure rules as a
++ * snapshot; OpenGL only. */
++uint64_t psx_presentation_gpu_upload(const uint16_t *pixels);
+ /* Transfer user to callback on success. The ordered render-thread record
+  * captures resources before subsequent native drawing, then calls ready on
+  * the GL owner. Bounded to four queued captures. Zero means no transfer.
+diff --git a/runtime/runtime.cmake b/runtime/runtime.cmake
+index 4d4d0ae..6a706b7 100644
+--- a/runtime/runtime.cmake
++++ b/runtime/runtime.cmake
+@@ -1690,6 +1690,7 @@ function(psxrecomp_add_runtime_target target)
+         LAUNCHER_PAD
+         LAUNCHER_BRAND
+         LAUNCHER_THEME
++        LAUNCHER_FONT
+         EXE_NAME
+         GAME_VERSION
+         MAX_PLAYERS
+@@ -2666,6 +2667,9 @@ function(psxrecomp_add_runtime_target target)
+         if(PSXRT_LAUNCHER_THEME)
+             list(APPEND _psx_recomp_ui_args THEME "${PSXRT_LAUNCHER_THEME}")
+         endif()
++        if(PSXRT_LAUNCHER_FONT)
++            list(APPEND _psx_recomp_ui_args FONT "${PSXRT_LAUNCHER_FONT}")
++        endif()
+         recomp_target_launcher_ui(${target} ${_psx_recomp_ui_args})
+         target_compile_definitions(${target} PRIVATE
+             RECOMP_UI_PSX_HAS_REWIND=$<BOOL:${PSXRECOMP_HAS_RBENGINE_SNAP}>)
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index ac16272..6d99a29 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -526,7 +526,7 @@ enum {
+     RTH_WIDE_RECOVERY, RTH_INTERP_SUSPENDED, RTH_PRESENT_VRAM,
+     RTH_PRESENT_WIDE, RTH_STATE, RTH_PEEK, RTH_RING_CAPTURE, RTH_DYN_STEP,
+     RTH_FRAME, RTH_FG_SRC, RTH_DEPTH, RTH_HD_NOTE, RTH_DITHER, RTH_WIDE_FEEDBACK,
+-    RTH_PRESENTATION_CAPTURE, RTH_VRAM_SYNC_COPY
++    RTH_PRESENTATION_CAPTURE, RTH_VRAM_SYNC_COPY, RTH_TEXTURE_BANK
+ };
+ /* GP0(A0) whose payload gpu.c is still streaming into its array (the
+  * facade's vram_upload_open, emulation thread), tracked whatever the HD
+@@ -6819,7 +6819,21 @@ int gl_renderer_read_display_hires(int x, int y, int w, int h, uint32_t *out,
+                                 cap_px, ow, oh);
+ }
+ 
++/* Replay of a recorded selection. */
++static void texture_bank_select_replay(uint16_t id) {
++    s_selected_bank_live_clut = 0;
++    s_selected_bank_tex = id ? s_bank_tex[id] : 0;
++}
++
+ int gl_renderer_select_texture_bank(uint16_t id) {
++    /* A bank that already has its texture is plain state: record it in order
++     * with the draws. Creating and forgetting textures sync, so s_bank_tex
++     * cannot change under the emulation thread here. Syncing per packet took
++     * the context back every frame, and presents then lost their timing. */
++    if ((!id || s_bank_tex[id]) && rth_record_mode()) {
++        RTH_REC(RTH_TEXTURE_BANK, 0, id);
++        return 1;
++    }
+     GL_RT_SYNC("select_texture_bank");
+     uint32_t width, height;
+     const uint16_t* pixels;
+@@ -9655,7 +9669,7 @@ static void plat_poll_gpu(void) {
+  * native frames handed over more than 1.5 ms after their deadline, where the
+  * time after the deadline went (per op kind; "other" = idle, wake-up, ticks). */
+ enum { OPR_N = 2048, OP_KINDS = 64 };
+-static const char *const s_op_names[] = { "pad", "semi","mask","twin","mod","precise","persp","fill","copy","flat_tri","gouraud_tri","tex_tri","shaded_tex_tri","flat_rect","tex_rect","tex_rect_scaled","line","shaded_line","vram_write","xfer_in","area","offset","wide_configure","wide_view","wide_target","wide_disable","wide_clear","wide_clear_margins","proj_tri","wide_recovery","interp_suspended","present_vram","present_wide","state","peek","ring_capture","dyn_step","frame","fg_src","depth","hd_note","dither","wide_feedback","presentation_capture","vram_sync_copy" };
++static const char *const s_op_names[] = { "pad", "semi","mask","twin","mod","precise","persp","fill","copy","flat_tri","gouraud_tri","tex_tri","shaded_tex_tri","flat_rect","tex_rect","tex_rect_scaled","line","shaded_line","vram_write","xfer_in","area","offset","wide_configure","wide_view","wide_target","wide_disable","wide_clear","wide_clear_margins","proj_tri","wide_recovery","interp_suspended","present_vram","present_wide","state","peek","ring_capture","dyn_step","frame","fg_src","depth","hd_note","dither","wide_feedback","presentation_capture","vram_sync_copy","texture_bank" };
+ static struct { uint64_t t0, t1; uint32_t op; } s_opr[OPR_N];
+ static uint32_t s_opr_n;
+ /* Present op stage stamps (render thread): 0 start, 1 batches flushed,
+@@ -10384,7 +10398,8 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
+                                 int apply_gamma, int src_scale) {
+     float u0, v0, u1, v1;
+     int area = 0;
+-    if (src_scale > 1 && lw > 0 && lh > 0 && w > 0 && h > 0) {
++    /* Smooth scaling off means hard pixels, also in a small window. */
++    if (src_scale > 1 && lw > 0 && lh > 0 && w > 0 && h > 0 && linear) {
+         float rx = (float)(w * src_scale) / (float)lw;
+         float ry = (float)(h * src_scale) / (float)lh;
+         area = (rx > PRESENT_AREA_MIN_RATIO || ry > PRESENT_AREA_MIN_RATIO);
+@@ -12416,6 +12431,7 @@ static void gl_rth_exec_inner(void *user, const RtCmd *c, const void *payload) {
+     case RTH_PRESENTATION_CAPTURE: presentation_gpu_capture_record(payload);break;
+     case RTH_SEMI:      glb_set_semi_transparency(v[0], v[1]); break;
+     case RTH_DITHER:    glb_set_dither(v[0]); break;
++    case RTH_TEXTURE_BANK: texture_bank_select_replay((uint16_t)v[0]); break;
+     case RTH_MASK:      glb_set_mask_bits(v[0], v[1]); break;
+     case RTH_TWIN:      glb_set_texture_window((uint32_t)v[0]); break;
+     case RTH_MOD:       glb_set_color_modulation(v[0], v[1], v[2], v[3]); break;
+diff --git a/runtime/src/presentation_gpu.inc b/runtime/src/presentation_gpu.inc
+index 8ae587b..840c573 100644
+--- a/runtime/src/presentation_gpu.inc
++++ b/runtime/src/presentation_gpu.inc
+@@ -537,6 +537,27 @@ uint64_t psx_presentation_gpu_snapshot(void) {
+     GL_RT_SYNC("presentation_snapshot");
+     return pgpu_snapshot_pool(s_pgpu_versions,PGPU_VERSIONS);
+ }
++uint64_t psx_presentation_gpu_upload(const uint16_t *pixels) {
++    if(gr_backend()!=GR_BACKEND_OPENGL)return 0;
++    GL_RT_SYNC("presentation_upload");
++    if(!pixels || !pgpu_available())return 0;
++    PgpuVersion *v=NULL;
++    for(unsigned i=0;i<PGPU_VERSIONS;++i)
++        if(!s_pgpu_versions[i].references) { v=&s_pgpu_versions[i];break; }
++    if(!v)return 0;
++    PgpuState saved;pgpu_state_save(&saved);
++    GLint row=0,alignment=4;
++    glGetIntegerv(0x0CF2,&row);glGetIntegerv(GL_UNPACK_ALIGNMENT,&alignment);
++    p_glBindBuffer(0x88EC,0);p_glActiveTexture(PSXGL_TEXTURE0);
++    if(!v->tex)v->tex=make_tex(PSXGL_R16UI,VRAM_W,VRAM_H,PSXGL_RED_INTEGER,GL_UNSIGNED_SHORT);
++    glBindTexture(GL_TEXTURE_2D,v->tex);
++    glPixelStorei(0x0CF2,0);glPixelStorei(GL_UNPACK_ALIGNMENT,2);
++    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,VRAM_W,VRAM_H,PSXGL_RED_INTEGER,GL_UNSIGNED_SHORT,pixels);
++    glPixelStorei(0x0CF2,row);glPixelStorei(GL_UNPACK_ALIGNMENT,alignment);
++    /* Never matched by a later VRAM snapshot, whatever epoch that has. */
++    v->epoch=UINT64_MAX;v->id=s_pgpu_next_id++;v->references=1;
++    pgpu_state_restore(&saved);return v->id;
++}
+ void psx_presentation_gpu_acquire(void) {
+ #if defined(PSX_HAVE_VULKAN)
+     if (gr_backend() == GR_BACKEND_VULKAN) vk_ut_block();   /* PSX_X_VK_UNLOCKED_THREAD: title reset/activate */
