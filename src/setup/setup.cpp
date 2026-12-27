@@ -185,6 +185,8 @@ static int play(const fs::path &data, const fs::path &disc) {
     const fs::path game = data / L"game", home = data / L"local"; std::error_code ec; fs::create_directories(home, ec);
     // Everything the game writes stays in this folder.
     SetEnvironmentVariableW(L"LOCALAPPDATA", home.c_str()); SetEnvironmentVariableW(L"APPDATA", home.c_str());
+    // The engine would move its saves and settings out of the game's folder for this; recomplauncher.json names that folder.
+    SetEnvironmentVariableW(L"RECOMPLAUNCHER_DATA", 0); SetEnvironmentVariableW(L"RECOMP_DATA_DIR", 0);
     wstring c = L"\"" + (game / L"Rayman.exe").wstring() + L"\"";
     if (!disc.empty()) {                        // straight into the game
         c += L" --no-launcher --disc \"" + disc.wstring() + L"\"";
