@@ -2,7 +2,9 @@
 
 Builds a native Windows version of the PlayStation game **Rayman (USA, SLUS-00005)** from your own disc, with true widescreen and frame interpolation. It uses the [PSXRecomp](https://github.com/mstan/psxrecomp) static recompiler.
 
-**No game is included.** There is no ready-made download here, and there cannot be one: a built game contains code from the original disc. You need your own copy of Rayman (USA) as a `.cue`/`.bin` image.
+**No game is included.** The download has the tools and the engine; the game itself is built on your PC from your own copy of Rayman (USA), as a `.cue`/`.bin` disc image. A built game contains code from the disc, so keep it for yourself.
+
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 ![The build window](docs/build-window.png)
 
@@ -13,26 +15,26 @@ Builds a native Windows version of the PlayStation game **Rayman (USA, SLUS-0000
 - **Launcher and in-game menu**: press F10, or Select + left stick click, to change both while playing.
 - Nearest-neighbour scaling, memory cards, controllers and quick saves.
 
-## Build
+## Set it up
 
-You need Windows 10 or 11 (64-bit), [git](https://git-scm.com/), [Python 3.11+](https://www.python.org/) (tick "Add python.exe to PATH") and several GB of free space.
+You need 64-bit Windows 10 or 11 and about 1 GB of free space. Nothing else has to be installed.
 
-1. Press **Code > Download ZIP** at the top of this page and unpack it.
-2. Double-click **`Build Rayman.bat`**.
-3. Choose your disc's `.cue` file and press **BUILD**. The first build can take a long time.
+1. Download **RaymanRecomp-...-Windows-x64.zip** from [Releases](../../releases/latest) and unpack it.
+2. Double-click **`RaymanRecomp.exe`**.
+3. Choose your disc's `.cue` file and press **BUILD**. This takes a few minutes, once.
 4. Press **PLAY**.
 
-Next time, open the same window to play, or start `game\Rayman.exe`. If git or Python is missing, the window says so and opens the download page.
+Everything stays inside the folder.
 
-It fetches PSXRecomp and recomp-ui at fixed versions, applies the changes in `patches`, downloads the PSXRecomp compiler package, and builds. No Sony BIOS is needed; the free OpenBIOS is used.
+## Build everything from source
 
-To build from a command line instead:
+The release's `kit` folder holds the engine ready-made. To build that too, get this source, [git](https://git-scm.com/) and [Python 3.11+](https://www.python.org/), then:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1 -Disc "D:\Rayman (USA)\Rayman (USA).cue"
 ```
 
-Everything stays inside the folder. Use `-Jobs 2` on a slow PC.
+It fetches PSXRecomp and recomp-ui at fixed versions, applies the changes in `patches`, downloads the PSXRecomp compiler package and builds. The first time can take up to an hour; `-Jobs 2` is easier on a slow PC. `packaging/makekit.py` then makes the kit from that build, and `src/setup/setup.cpp` is the source of `RaymanRecomp.exe`.
 
 ## Known limits
 
@@ -50,8 +52,10 @@ Everything stays inside the folder. Use `-Jobs 2` on a slow PC.
 | `game.toml`, `title.toml`, `seeds` | Settings and function addresses for the recompiler |
 | `launcher/theme.ini` | Launcher colours. Your own `logo.tga` and `rayman.ttf` can go beside it |
 | `launcher/text` | The build window's lettering, as pictures drawn with the fan-made *Rayman 2* font (the font is not included) |
+| `src/setup` | `RaymanRecomp.exe`: reads the disc, builds the game with the kit, starts it |
+| `recomplauncher.json` | Setup in RecompLauncher |
 | `Build Rayman.bat`, `launcher.ps1`, `launcher-art.ps1` | The build window and its original artwork |
-| `build.ps1` | The build itself, also usable on its own |
+| `build.ps1` | The build from source |
 
 ## Licence and credits
 

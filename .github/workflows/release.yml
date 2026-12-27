@@ -1,0 +1,27 @@
+name: Release
+# Puts the download together from this source and the ready-made parts on the "kit" branch.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { ref: kit, path: kit-branch }
+      - name: Pack
+        run: |
+          v=$(cat VERSION); test "v$v" = "$GITHUB_REF_NAME"
+          cat kit-branch/kit.tar.xz.* > kit.tar.xz && (cd kit-branch && sha256sum -c SHA256SUMS)
+          mkdir -p out/RaymanRecomp && tar -xJf kit.tar.xz -C out/RaymanRecomp
+          test "$(cat out/RaymanRecomp/kit/version.txt)" = "$v"
+          cp -r "Build Rayman.bat" launcher.ps1 launcher-art.ps1 launcher recomplauncher.json README.md LICENSE VERSION out/RaymanRecomp/
+          cp licenses/* out/RaymanRecomp/licenses/
+          sed -i 's/\r$//; s/$/\r/' out/RaymanRecomp/*.ps1 "out/RaymanRecomp/Build Rayman.bat" out/RaymanRecomp/launcher/*.ps1
+          (cd out/RaymanRecomp && zip -9 -q -r ../RaymanRecomp-v$v-Windows-x64.zip .)
+      - name: Publish
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: gh release create "$GITHUB_REF_NAME" out/*.zip --title "Rayman Recompiled $(cat VERSION)" --notes-file packaging/release-notes.md

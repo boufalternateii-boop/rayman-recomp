@@ -1,9 +1,12 @@
-# The build window opened by "Build Rayman.bat". It runs build.ps1 and shows its progress.
+# The build window. The release brings ready-made parts in "kit" and builds with RaymanRecomp.exe; a copy of
+# the source alone has neither, and builds everything with build.ps1.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $root = $PSScriptRoot
 $game = Join-Path $root 'game\Rayman.exe'
+$builder = Join-Path $root 'RaymanRecomp.exe'
+$ready = (Test-Path $builder) -and (Test-Path (Join-Path $root 'kit'))
 $remember = Join-Path $root 'tools\disc.txt'
 $logOut = Join-Path $root 'tools\build.log'
 $logErr = Join-Path $root 'tools\build-errors.log'
@@ -107,12 +110,13 @@ function Set-Disc([string]$Path) {
         else { Say 'Please choose the .cue file that belongs to your disc'; return }
     }
     $disc.Text = $Path
-    Say 'Ready! / The first build gets its tools and can take a long time'
+    if ($ready) { Say 'Ready! / Building takes a few minutes' } else { Say 'Ready! / The first build gets its tools and can take a long time' }
     Update-Buttons
 }
 
 # Returns an explanation and a download page when something is missing.
 function Get-Missing {
+    if ($ready) { return }
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         return @('Git is needed to fetch the engine. Install it, keeping the suggested options, then open this window again.', 'https://git-scm.com/download/win')
     }
@@ -137,6 +141,7 @@ function Read-Tail([string]$Path, [int]$Bytes) {
 
 # The compiler keeps a list of finished parts; -1 until there is one.
 function Get-Percent {
+    if ($ready) { return $script:percent }
     $folder = Join-Path $root 'build\release'
     $plan = Join-Path $folder 'build.ninja'; $finished = Join-Path $folder '.ninja_log'
     if ($script:step -notlike 'Build*' -or -not (Test-Path $plan) -or -not (Test-Path $finished)) { return -1 }
@@ -147,7 +152,7 @@ function Get-Percent {
 }
 
 function Start-Build {
-    $script:started = Get-Date; $script:parts = 0
+    $script:started = Get-Date; $script:parts = 0; $script:percent = -1
     $script:step = $null
     $missing = Get-Missing
     if ($missing) {
@@ -159,8 +164,14 @@ function Start-Build {
     [IO.File]::WriteAllText($remember, $disc.Text)
     $env:PYTHONUNBUFFERED = '1'
     $script:stopped = $false
-    $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Disc "{1}"' -f (Join-Path $root 'build.ps1'), $disc.Text
-    $script:job = Start-Process powershell -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $logOut -RedirectStandardError $logErr
+    if ($ready) {
+        $program = $builder; $arguments = '--prepare "--game={0}" --data "{1}"' -f $disc.Text, $root
+        # Pressing BUILD AGAIN means it.
+        Remove-Item (Join-Path $root 'game\build-version.txt') -ErrorAction SilentlyContinue
+    } else {
+        $program = 'powershell'; $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Disc "{1}"' -f (Join-Path $root 'build.ps1'), $disc.Text
+    }
+    $script:job = Start-Process $program -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $logOut -RedirectStandardError $logErr
     $null = $script:job.Handle            # keeps the exit code readable
     $log.Clear(); Set-Progress 0
     $timer.Start(); Update-Buttons
@@ -176,6 +187,12 @@ function Update-Progress {
     $text = Read-Tail $logOut 6000
     $errors = Read-Tail $logErr 3000
     $lines = @(($text -split "\r?\n") | Where-Object { $_.Trim() })
+    if ($ready) {
+        # "progress 0.4 Text"; anything else is the reason it stopped.
+        $at = @($lines | Where-Object { $_ -match '^progress ' })[-1]
+        if ($at -match '^progress ([\d.]+) ') { $script:percent = [Math]::Max(1, [int](100 * [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture))); $script:step = 'Build' }
+        $lines = @($lines | ForEach-Object { $_ -replace '^progress [\d.]+ ', '' -replace '^wrong-input game ', '' })
+    }
     $step = @($lines | Where-Object { $_ -like '== *' })[-1]
     if ($step) { $script:step = $step.Substring(3) }
     $shown = ($lines | Select-Object -Last 40) -join "`r`n"
@@ -186,7 +203,8 @@ function Update-Progress {
         $percent = Get-Percent
         Set-Progress $percent
     }
-    if ($script:step -like 'Build*') { Say 'Building the game. This takes a while!' }
+    if ($ready) { Say 'Building the game' }
+    elseif ($script:step -like 'Build*') { Say 'Building the game. This takes a while!' }
     elseif ($script:step -like 'Download*') { Say 'Getting the tools' }
     else { Say 'Getting the engine ready' }
     if (-not $done) { return }
@@ -207,7 +225,10 @@ $browse.Add_Click({
     if ($d.ShowDialog($form) -eq 'OK') { Set-Disc $d.FileName }
 })
 $build.Add_Click({ if ($script:job) { Stop-Build } else { Start-Build } })
-$play.Add_Click({ Start-Process $game -WorkingDirectory (Split-Path $game) })
+$play.Add_Click({
+    if (Test-Path $builder) { Start-Process $builder -ArgumentList ('--play --data "{0}"' -f $root) -WorkingDirectory $root }
+    else { Start-Process $game -WorkingDirectory (Split-Path $game) }
+})
 $form.Add_DragEnter({ if (-not $script:job -and $_.Data.GetDataPresent('FileDrop')) { $_.Effect = 'Copy' } })
 $form.Add_DragDrop({ Set-Disc ($_.Data.GetData('FileDrop')[0]) })
 $form.Add_FormClosing({
