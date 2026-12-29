@@ -110,7 +110,7 @@ function Set-Disc([string]$Path) {
         else { Say 'Please choose the .cue file that belongs to your disc'; return }
     }
     $disc.Text = $Path
-    if ($ready) { Say 'Ready! / Building takes a few minutes' } else { Say 'Ready! / The first build gets its tools and can take a long time' }
+    if ($ready) { Say 'Ready! Press Build' } else { Say 'Ready! / The first build gets its tools and can take a long time' }
     Update-Buttons
 }
 
@@ -241,4 +241,6 @@ Say 'Choose your disc to begin'
 if (Test-Path $remember) { $last = [IO.File]::ReadAllText($remember).Trim(); if ($last -and (Test-Path -LiteralPath $last)) { Set-Disc $last } }
 if (Test-Path $game) { Say 'The game is built. Press Play to start it' }
 Update-Buttons
+# By the time a disc is chosen, the tools are in memory.
+if ($ready -and -not (Test-Path $game)) { Start-Process $builder -ArgumentList '--warm' -WindowStyle Hidden }
 [void]$form.ShowDialog()

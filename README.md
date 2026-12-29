@@ -21,7 +21,7 @@ You need 64-bit Windows 10 or 11 and about 1 GB of free space. Nothing else has 
 
 1. Download **RaymanRecomp-...-Windows-x64.zip** from [Releases](../../releases/latest) and unpack it.
 2. Double-click **`RaymanRecomp.exe`**.
-3. Choose your disc's `.cue` file and press **BUILD**. This takes a few minutes, once.
+3. Choose your disc's `.cue` file and press **BUILD**. This happens once and usually takes under a minute; an old or busy PC may need a minute or two.
 4. Press **PLAY**.
 
 Everything stays inside the folder.

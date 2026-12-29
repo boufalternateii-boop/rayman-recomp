@@ -41,7 +41,7 @@ for h in hdr:
         if os.path.exists(d) and open(d,'rb').read()!=open(h,'rb').read(): sys.exit('two different '+d)
     os.makedirs(os.path.dirname(d),exist_ok=True); shutil.copyfile(h,d); used.append(d[len(O)+1:])
 print('headers:',*used,sep='\n  ')
-flags=[f for f in flags if f!=prof]+['-DPSX_EXECUTION_PROFILE_CONFIG="profile.h"']
+flags=[f for f in flags if f!=prof and f!='-O3']+['-w']+['-DPSX_EXECUTION_PROFILE_CONFIG="profile.h"']
 # link
 link=split(re.sub(r'^.*?&& ("?[^&]*clang\+\+.*?) && .*$',r'\1',next(l for l in cmds if ' -o Rayman.exe' in l)))
 rsp=[x for x in link if x.startswith('@')]
@@ -52,13 +52,12 @@ else: objs=[x for x in link if x.endswith('.obj')]; libs=[x for x in link if x.e
 eng=[x for x in objs if '/generated/game/' not in x.replace('\\','/')]; print(len(objs),'objects,',len(eng),'engine;',len(libs),'libraries')
 os.makedirs(O+'/tmp'); names=[]
 for k,x in enumerate(eng):
-    n='%s/tmp/%03d_%s'%(O,k,os.path.basename(x)); subprocess.run([T+'/bin/llvm-strip.exe','--strip-debug','-o',n,B+'/'+x],check=True); names.append(n)
+    n='%s/tmp/%03d_%s'%(O,k,os.path.basename(x)); shutil.copyfile(B+'/'+x,n); names.append(n)   # not llvm-strip: it writes out .bss
 open(O+'/tmp/l.rsp','w').write('\n'.join('"%s"'%n for n in names)); subprocess.run([T+'/bin/llvm-ar.exe','rcs',O+'/lib/engine.a','@'+O+'/tmp/l.rsp'],check=True); shutil.rmtree(O+'/tmp')
 ll=[]
 for x in libs:
     if x.startswith('-l'): ll.append(x); continue
     s=real(x); s=s if ':' in s else B+'/'+s; n=os.path.basename(s); shutil.copyfile(s,O+'/lib/'+n)
-    if '/toolchain/' not in s: subprocess.run([T+'/bin/llvm-strip.exe','--strip-debug',O+'/lib/'+n])
     ll.append('lib/'+n)
 json.dump(dict(flags=flags,libs=ll),open(O+'/args.json','w'),indent=1)
 print(flags); print(ll)
@@ -104,6 +103,6 @@ open(O+'/link.rsp','w',newline='\n').write('\n'.join(['--stack=67108864',*o[:k],
 R=P+'/build/release'; G=O+'/game'; os.makedirs(G+'/mods')
 for n in ('Rayman.execution.json','game.toml'): shutil.copyfile(R+'/'+n,G+'/'+n)
 for n in ('assets','bios'): shutil.copytree(R+'/'+n,G+'/'+n)
-shutil.copytree(R+'/mods/bundled',G+'/mods/bundled'); shutil.copyfile(P+'/game.toml',O+'/game.toml'); shutil.copyfile(P+'/seeds/ghidra_funcs.txt',O+'/ghidra_funcs.txt')
+shutil.copytree(R+'/mods/bundled',G+'/mods/bundled'); shutil.copyfile(P+'/game.toml',O+'/game.toml'); shutil.copyfile(P+'/seeds/ghidra_funcs.txt',O+'/ghidra_funcs.txt'); shutil.copyfile(os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','seeds','hot.txt'),O+'/hot.txt')
 shutil.copyfile(P+'/psxrecomp/recompiler/build/psxrecomp-game.exe',O+'/bin/psxrecomp-game.exe'); open(O+'/version.txt','w').write(open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','VERSION')).read().strip())
 os.makedirs(O+'/bios'); shutil.copyfile(P+'/psxrecomp/bios/SCPH1001.toml',O+'/bios/SCPH1001.toml')

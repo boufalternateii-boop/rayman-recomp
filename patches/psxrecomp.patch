@@ -12,6 +12,438 @@ index d6a81d7..c2a950e 100644
          APP_ICON "${_icon}"
          PRELOADED_MODS_DIR "${_mods}"
          NETPLAY_LOBBY_URL "${PSXT_LOBBY_URL}"
+diff --git a/recompiler/include/code_generator.h b/recompiler/include/code_generator.h
+index 44e961c..4f37586 100644
+--- a/recompiler/include/code_generator.h
++++ b/recompiler/include/code_generator.h
+@@ -39,6 +39,10 @@ struct CPUState {
+ };
+ 
+ // Code generation configuration
++/* The caller compiles without PSX_PGXP, so the alternate bodies that only a
++ * PGXP build selects (each a further copy of the function) are not written. */
++bool codegen_without_pgxp_variants();
++
+ struct CodeGenConfig {
+     bool emit_comments;           // Include MIPS instruction comments
+     bool emit_line_numbers;       // Include original address as comments
+@@ -327,7 +331,8 @@ public:
+     // Generate complete C file with all functions
+     std::string generate_file(
+         const std::vector<Function>& functions,
+-        const ControlFlowGraphs& cfgs);
++        const ControlFlowGraphs& cfgs,
++        bool monolith = true);
+ 
+     // The generated functions from the most recent generate_file() call
+     // (post mid-function-split pass). Consumed by main_psx to write the
+diff --git a/recompiler/src/code_generator.cpp b/recompiler/src/code_generator.cpp
+index f79a132..af6413c 100644
+--- a/recompiler/src/code_generator.cpp
++++ b/recompiler/src/code_generator.cpp
+@@ -1,3 +1,7 @@
++#include <atomic>
++#include <exception>
++#include <mutex>
++#include <thread>
+ #include "code_generator.h"
+ #include "pgxp_hook_emitter.h"
+ #include "pgxp_dataflow.h"
+@@ -146,10 +150,17 @@ static bool should_print_reserved_opcode_warning(uint32_t addr) {
+     const char* e = std::getenv("PSXRECOMP_VERBOSE_RI_WARNINGS");
+     if (e != nullptr && e[0] != '\0' && e[0] != '0')
+         return true;
++    static std::mutex seen_lock;
++    std::lock_guard<std::mutex> hold(seen_lock);
+     static std::unordered_set<uint32_t> seen;
+     return seen.insert(addr).second;
+ }
+ 
++bool codegen_without_pgxp_variants() {
++    static const bool on = [] { const char* e = std::getenv("PSXRECOMP_NO_PGXP_VARIANTS"); return e && *e == '1'; }();
++    return on;
++}
++
+ static bool codegen_cycle_per_insn() {
+     // DEFAULT ON for the faithful-timing (cycle-audit) branch: each instruction
+     // charges its cost at its own site, so the running cycle count is correct
+@@ -2600,7 +2611,7 @@ std::string CodeGenerator::translate_basic_block(
+             if(condition.find("psx_")!=std::string::npos||condition.find("gte_")!=std::string::npos)safe=false;
+         }
+         const auto plan=safe?pgxp_integer_operation(words):PgxpOperationPlan{};
+-        if(plan.valid) {
++        if(plan.valid && !codegen_without_pgxp_variants()) {
+             precision_operation_reentry_=true;
+             const auto continuations_before=cps_cur_continuations_;
+             const std::string canonical=translate_basic_block(block,cfg);
+@@ -3938,7 +3949,7 @@ GeneratedFunction CodeGenerator::generate_function(
+     std::string private_blocks, private_fallthrough_receipt;
+     precision_region_owner_=func.name+"_precision";
+     precision_region_materializers_.clear();
+-    prepare_precision_regions(cfg);
++    if(codegen_without_pgxp_variants()) precision_region_plan_={}; else prepare_precision_regions(cfg);
+     // Inline mid-block jump-table entries and local cycle accumulators need a
+     // separate receipt for every entrance; retain the full canonical function.
+     const bool regions=cps_enabled_ && !config_.overlay_mode && extra_labels_.empty() &&
+@@ -4658,9 +4669,18 @@ std::vector<GeneratedFunction> CodeGenerator::generate_all_functions(
+ 
+     int total_lines = 0;
+ 
+-    for (const Function& func : functions) {
++    // Each function is emitted on its own, so they are shared out over the
++    // processor's cores. Every worker is a copy of this generator; what a
++    // function adds to the unit-wide tables is merged in function order below,
++    // which keeps the output independent of the number of workers.
++    struct Emitted { std::vector<GeneratedFunction> functions; std::map<uint32_t, uint32_t> owners; std::vector<std::string> decls; };
++    std::vector<const Function*> work;
++    for (const Function& f : functions)
++        if (f.alias_walk_lo == 0 || alias_groups_emitted.insert(f.alias_walk_lo).second) work.push_back(&f);
++    std::vector<Emitted> emitted(work.size());
++    auto emit_one = [&](CodeGenerator& self, const Function& func, std::vector<GeneratedFunction>& results) {
++        do {
+         if (func.alias_walk_lo != 0) {
+-            if (!alias_groups_emitted.insert(func.alias_walk_lo).second) continue;
+             const auto& group = alias_groups.at(func.alias_walk_lo);
+             if (cfgs.count(func.start_addr) == 0) continue;
+             const ControlFlowGraph& cfg = cfgs.at(func.start_addr);
+@@ -4670,9 +4690,8 @@ std::vector<GeneratedFunction> CodeGenerator::generate_all_functions(
+             auto ft_it = func_name_by_addr.find(func.end_addr);
+             if (ft_it != func_name_by_addr.end()) fallthrough_name = ft_it->second;
+ 
+-            auto group_funcs = generate_alias_group(group, cfg, fallthrough_name);
++            auto group_funcs = self.generate_alias_group(group, cfg, fallthrough_name);
+             for (auto& gf : group_funcs) {
+-                total_lines += gf.line_count;
+                 results.push_back(std::move(gf));
+             }
+             continue;
+@@ -4705,7 +4724,7 @@ std::vector<GeneratedFunction> CodeGenerator::generate_all_functions(
+             fallthrough_name = ft_it->second;
+         }
+ 
+-        GeneratedFunction gen_func = generate_function(func, cfg, fallthrough_name);
++        GeneratedFunction gen_func = self.generate_function(func, cfg, fallthrough_name);
+ 
+         // PSX_EMIT_PROD (DEFAULT ON): a "function" whose body is overwhelmingly
+         // untranslatable (TODO-opcode) words is a data region that discovery's
+@@ -4719,11 +4738,10 @@ std::vector<GeneratedFunction> CodeGenerator::generate_all_functions(
+         // Tomba2, Ape Escape, MMX6. Set PSX_EMIT_PROD=0 to restore the full-scan
+         // (oracle) emission. Proper productionization moves this judgment UPSTREAM
+         // into discovery's validity check (sub-field aware) in function_analysis.
+-        static int s_emit_prod = -1;
+-        if (s_emit_prod < 0) {
++        static const int s_emit_prod = [] {
+             const char* e = std::getenv("PSX_EMIT_PROD");
+-            s_emit_prod = (e && *e == '0') ? 0 : 1;  // default ON; =0 restores full-scan baseline
+-        }
++            return (e && *e == '0') ? 0 : 1;  // default ON; =0 restores full-scan baseline
++        }();
+         if (s_emit_prod) {
+             size_t todo = 0, pos = 0;
+             while ((pos = gen_func.body.find("TODO: opcode", pos)) != std::string::npos) { todo++; pos += 12; }
+@@ -4740,14 +4758,44 @@ std::vector<GeneratedFunction> CodeGenerator::generate_all_functions(
+                 data_stub.full_code = data_stub.signature + "\n" + data_stub.body;
+                 data_stub.line_count = 4;
+                 data_stub.dispatchable = false;
+-                total_lines += data_stub.line_count;
+                 results.push_back(std::move(data_stub));
+                 continue;
+             }
+         }
+ 
+-        total_lines += gen_func.line_count;
+-        results.push_back(gen_func);
++        if (codegen_without_pgxp_variants()) std::string().swap(gen_func.body);   // full_code has it too
++        results.push_back(std::move(gen_func));
++        } while (false);
++    };
++    {
++        std::atomic<size_t> next{0};
++        std::mutex failure_lock;
++        std::exception_ptr failure;
++        auto run = [&] {
++            try {
++                CodeGenerator self(*this);
++                for (size_t i; (i = next.fetch_add(1)) < work.size();) {
++                    emit_one(self, *work[i], emitted[i].functions);
++                    emitted[i].owners.swap(self.cps_continuation_owner_);
++                    emitted[i].decls.swap(self.alias_body_decls_);
++                }
++            } catch (...) {
++                std::lock_guard<std::mutex> hold(failure_lock);
++                if (!failure) failure = std::current_exception();
++                next = work.size();
++            }
++        };
++        const size_t count = std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()), work.size() / 64 + 1);
++        std::vector<std::thread> pool;
++        for (size_t i = 1; i < count; ++i) pool.emplace_back(run);
++        run();
++        for (auto& t : pool) t.join();
++        if (failure) std::rethrow_exception(failure);
++    }
++    for (Emitted& e : emitted) {
++        for (auto& gf : e.functions) { total_lines += gf.line_count; results.push_back(std::move(gf)); }
++        for (const auto& [pc, owner] : e.owners) cps_continuation_owner_[pc] = owner;
++        for (auto& d : e.decls) alias_body_decls_.push_back(std::move(d));
+     }
+ 
+     fmt::print("✓ Generated {} functions\n", results.size());
+@@ -4939,7 +4987,7 @@ std::string CodeGenerator::build_shared_decls_header(const std::vector<Generated
+ 
+ std::string CodeGenerator::generate_file(
+     const std::vector<Function>& functions,
+-    const ControlFlowGraphs& cfgs) {
++    const ControlFlowGraphs& cfgs, bool monolith) {
+ 
+     std::stringstream ss;
+ 
+@@ -5176,7 +5224,7 @@ std::string CodeGenerator::generate_file(
+     auto gen_funcs = generate_all_functions(functions_mut, cfgs_mut);
+ 
+     // Forward declarations for all functions
+-    if (!gen_funcs.empty()) {
++    if (monolith && !gen_funcs.empty()) {
+         ss << "/* Forward declarations */\n";
+         for (const auto& gen_func : gen_funcs) {
+             ss << gen_func.signature << ";\n";
+@@ -5186,13 +5234,13 @@ std::string CodeGenerator::generate_file(
+     }
+ 
+     // Function definitions
+-    for (const auto& gen_func : gen_funcs) {
++    if (monolith) for (const auto& gen_func : gen_funcs) {
+         ss << gen_func.full_code << "\n";
+     }
+ 
+     // Stash for the split-shard writer (main_psx); copy is intentional so the
+     // caller can consume it after generate_file() returns the monolith text.
+-    last_gen_funcs_ = gen_funcs;
++    last_gen_funcs_ = std::move(gen_funcs);
+ 
+     // Preserve the exact post-split CFG inventory used by the emitted C. The
+     // dispatch generator consumes this so synthesized fallthrough functions
+diff --git a/recompiler/src/main_psx.cpp b/recompiler/src/main_psx.cpp
+index 12a9244..f2234f5 100644
+--- a/recompiler/src/main_psx.cpp
++++ b/recompiler/src/main_psx.cpp
+@@ -1,3 +1,11 @@
++#include <cstring>
++#include <string_view>
++#include <thread>
++#include <cstdio>
++#ifdef _WIN32
++#include <fcntl.h>
++#include <io.h>
++#endif
+ #include <cstdio>
+ #include <exception>
+ #include <cerrno>
+@@ -142,6 +150,143 @@ static std::string source_page_crc_table(const std::vector<uint8_t>& image,
+     return ds;
+ }
+ 
++/* The part of a function that such a unit compiles: a release build with block
++ * cycles and native spans, without PGXP, co-simulation, debug tools or tail
++ * chains. Everything around each guest instruction that is empty there is left
++ * out, along with the notes; reading it was half of the compile time. */
++static void append_slim(std::string& out, const std::string& in) {
++    struct Level { int known; bool keep; };       // known: 1/0 decided here, -1 left to the compiler
++    std::vector<Level> levels;
++    const auto live = [&] { for (const Level& l : levels) if (!l.keep) return false; return true; };
++    const auto starts = [](const char* p, const char* end, const char* with) {
++        const size_t n = std::strlen(with); return static_cast<size_t>(end - p) >= n && std::memcmp(p, with, n) == 0; };
++    const char* p = in.data();
++    const char* const stop = p + in.size();
++    while (p < stop) {
++        const char* nl = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(stop - p)));
++        const char* end = nl ? nl : stop;
++        const char* at = p;
++        p = nl ? nl + 1 : stop;
++        while (at < end && (*at == ' ' || *at == '\t')) ++at;
++        while (end > at && (end[-1] == ' ' || end[-1] == '\r')) --end;
++        if (at == end) continue;
++        if (*at == '#') {
++            if (starts(at, end, "#if")) {
++                int known = -1;
++                const std::string_view line(at, static_cast<size_t>(end - at));
++                if (line == "#ifdef PSX_ENABLE_BLOCK_CYCLES" || line == "#if defined(PSX_ENABLE_BLOCK_CYCLES) && defined(PSX_NATIVE_CPU_SPANS)") known = 1;
++                else if (line == "#ifdef PSX_COSIM" || line == "#ifndef PSX_NO_DEBUG_TOOLS" ||
++                         line == "#if defined(PSX_NATIVE_TAIL_CHAINS) && PSX_NATIVE_TAIL_CHAINS && !defined(PSX_OVERLAY_DLL_BUILD)" ||
++                         (starts(at, end, "#if defined(PSX_PGXP) && PSX_PGXP") && line.find('|') == std::string_view::npos)) known = 0;
++                const bool show = known < 0 && live();
++                levels.push_back({known, known != 0});
++                if (show) out.append(at, end).push_back('\n');
++                continue;
++            }
++            if (!levels.empty() && starts(at, end, "#else")) {
++                if (levels.back().known >= 0) levels.back().keep = levels.back().known == 0;
++                else if (live()) out.append(at, end).push_back('\n');
++                continue;
++            }
++            if (!levels.empty() && starts(at, end, "#endif")) {
++                const int known = levels.back().known;
++                levels.pop_back();
++                if (known < 0 && live()) out.append(at, end).push_back('\n');
++                continue;
++            }
++        }
++        if (!live()) continue;
++        if (starts(at, end, "/*") && end - at >= 4 && end[-1] == '/' && end[-2] == '*' &&
++            std::string_view(at, static_cast<size_t>(end - at)).find("*/") == static_cast<size_t>(end - at) - 2) continue;
++        // A note after the code on the line.
++        while (end - at > 4 && end[-1] == '/' && end[-2] == '*') {
++            const std::string_view line(at, static_cast<size_t>(end - at));
++            const size_t note = line.rfind("  /* ");
++            if (note == std::string_view::npos || line.find("*/", note) != line.size() - 2) break;
++            end = at + note;
++            while (end > at && end[-1] == ' ') --end;
++        }
++        if (at == end) continue;
++        if (end[-1] == ';' && (starts(at, end, "psx_cyc_step(cpu, ") || starts(at, end, "psx_icache_fetch(cpu, ")) &&
++            std::memchr(at, ';', static_cast<size_t>(end - at)) == end - 1) continue;
++        if (starts(at, end, "PGXP_") && (end[-1] == ';' || end[-1] == '}')) {
++            if (end[-1] == '}') out.append("}\n");      // the block its operands were kept in
++            continue;
++        }
++        if (starts(at, end, "PSX_DEBUG_BLOCK_OBSERVE(") && std::memchr(at, ';', static_cast<size_t>(end - at)) == end - 1) continue;
++        if (starts(at, end, "PSX_DEBUG_LOAD_PC(")) {
++            const char* semi = static_cast<const char*>(std::memchr(at, ';', static_cast<size_t>(end - at)));
++            if (semi) for (at = semi + 1; at < end && *at == ' ';) ++at;
++        }
++        // Operands kept for the PGXP hook that follows. A coprocessor load (_pgxv) uses them itself.
++        if (starts(at, end, "{ uint32_t _pgx") && std::string_view(at, static_cast<size_t>(end - at)).find("_pgxv") == std::string_view::npos) {
++            const char* from = at + 2;
++            while (starts(from, end, "uint32_t _pgx1 = ") || starts(from, end, "uint32_t _pgx2 = ") || starts(from, end, "uint32_t _pgxa = ")) {
++                const char* semi = static_cast<const char*>(std::memchr(from, ';', static_cast<size_t>(end - from)));
++                if (!semi || std::memchr(from, '(', static_cast<size_t>(semi - from))) break;    // registers only, no calls
++                for (from = semi + 1; from < end && *from == ' ';) ++from;
++            }
++            out.append("{ ");
++            at = from;
++        }
++        out.append(at, end).push_back('\n');
++    }
++}
++
++/* PSXRECOMP_UNITS="<out>,<out>,...": the whole game as that many complete C
++ * sources, for one compiler run each. An output is a path, or on Windows the
++ * number of an inherited pipe handle, so nothing has to touch the disk. The
++ * first unit holds the dispatch tables and the functions named in the file
++ * PSXRECOMP_HOT (one per line), where the game spends its time: the caller
++ * optimises that one and compiles the rest, shared out evenly over the other
++ * units, without. Returns an error text or "". */
++static std::string write_units(const std::string& outputs, const char* hot_file, const std::string& decls,
++                               const std::vector<PSXRecomp::GeneratedFunction>& functions,
++                               const std::string& dispatch) {
++    std::vector<std::string> names;
++    std::stringstream split(outputs);
++    for (std::string n; std::getline(split, n, ',');) names.push_back(n);
++    std::set<std::string> hot;
++    if (hot_file) { std::ifstream in(hot_file); for (std::string n; in >> n;) hot.insert(n); }
++    std::vector<std::vector<const std::string*>> units(names.size());
++    std::vector<size_t> size(names.size(), 0);
++    for (const auto& f : functions) {
++        size_t to = 0;
++        if (names.size() > 1 && !hot.count(f.function_name))
++            to = static_cast<size_t>(std::min_element(size.begin() + 1, size.end()) - size.begin());
++        units[to].push_back(&f.full_code);
++        size[to] += f.full_code.size() + 64;
++    }
++    std::vector<std::string> errors(names.size());
++    std::vector<std::thread> writers;
++    for (size_t i = 0; i < names.size(); ++i) writers.emplace_back([&, i] {
++        FILE* out = nullptr;
++#ifdef _WIN32
++        if (names[i].find_first_not_of("0123456789") == std::string::npos) {
++            const int fd = _open_osfhandle(static_cast<intptr_t>(std::stoull(names[i])), 0);
++            if (fd >= 0) { _setmode(fd, _O_BINARY); out = _fdopen(fd, "wb"); }
++        } else
++#endif
++            out = std::fopen(names[i].c_str(), "wb");
++        if (!out) { errors[i] = "cannot open unit output " + names[i]; return; }
++        std::setvbuf(out, nullptr, _IOFBF, 1 << 20);
++        bool ok = std::fwrite(decls.data(), 1, decls.size(), out) == decls.size();
++        std::string slim;
++        for (const std::string* text : units[i]) {
++            append_slim(slim, *text);
++            if (slim.size() < (1u << 20) && text != units[i].back()) continue;
++            ok = ok && std::fwrite(slim.data(), 1, slim.size(), out) == slim.size();
++            slim.clear();
++        }
++        if (i == 0) ok = ok && std::fwrite(dispatch.data(), 1, dispatch.size(), out) == dispatch.size();
++        ok = std::fclose(out) == 0 && ok;
++        if (!ok) errors[i] = "cannot write unit output " + names[i];
++    });
++    for (auto& w : writers) w.join();
++    for (const auto& e : errors) if (!e.empty()) return e;
++    return {};
++}
++
+ int main(int argc, char** argv) {
+     try {
+         return psxrecomp_game_main(argc, argv);
+@@ -1856,6 +2001,10 @@ static int psxrecomp_game_main(int argc, char** argv) {
+         sample_funcs.push_back(analysis_result.functions[i]);
+     }
+ 
++    // Compiler-ready units instead of files (see write_units below).
++    const char* unit_outputs = std::getenv("PSXRECOMP_UNITS");
++    if (unit_outputs && (!*unit_outputs || overlay_mode)) unit_outputs = nullptr;
++    if (unit_outputs) sample_funcs.clear();
+     auto generated = codegen.generate_all_functions(sample_funcs, all_cfgs);
+ 
+     // Print first generated function as example
+@@ -1874,9 +2023,14 @@ static int psxrecomp_game_main(int argc, char** argv) {
+     std::filesystem::path output_filename = out_dir / (exe_stem + "_full.c");
+     fmt::print("Generating complete C file: {}\n", output_filename.string());
+ 
+-    std::string full_c_code = codegen.generate_file(analysis_result.functions, all_cfgs);
++    std::string full_c_code = codegen.generate_file(analysis_result.functions, all_cfgs, unit_outputs == nullptr);
+     std::set<uint32_t> dispatch_addrs;
+-    {
++    if (unit_outputs) {
++        // The monolith was not put together: the same names from the list.
++        for (const auto& gf : codegen.last_gen_funcs())
++            if (gf.function_name.size() == 13 && gf.function_name.rfind("func_", 0) == 0)
++                dispatch_addrs.insert((uint32_t)std::strtoul(gf.function_name.c_str() + 5, nullptr, 16));
++    } else {
+         const std::string marker = "void func_";
+         size_t pos = 0;
+         while ((pos = full_c_code.find(marker, pos)) != std::string::npos) {
+@@ -1984,7 +2138,10 @@ static int psxrecomp_game_main(int argc, char** argv) {
+     // the on-disk representation changes. Function bodies are byte-identical
+     // to what full_c_code would have contained; see
+     // CodeGenerator::last_gen_funcs() / build_shared_decls_header().
+-    if (overlay_mode) {
++    std::string unit_decls;
++    if (unit_outputs) {
++        unit_decls = codegen.build_shared_decls_header(all_gen_funcs, variant_alias_decls);
++    } else if (overlay_mode) {
+         // Overlays are single small TUs consumed by compile_overlays.py, which
+         // reads <stem>_full.c directly. Emit the monolith; the split path below
+         // would delete _full.c and leave only shards, breaking overlay compile
+@@ -2091,7 +2248,7 @@ static int psxrecomp_game_main(int argc, char** argv) {
+     // loader's per-entry validity hash. Emitted alongside _full.c for every
+     // build; only the overlay path actually loads it.
+     const std::string& ranges_manifest = all_ranges_manifest;
+-    {
++    if (!unit_outputs) {
+         std::filesystem::path ranges_filename = out_dir / (exe_stem + "_full.ranges");
+         if (write_file_if_changed(ranges_filename, ranges_manifest)) {
+             fmt::print("✓ Saved code-range manifest to {}\n\n",
+@@ -2126,6 +2283,11 @@ static int psxrecomp_game_main(int argc, char** argv) {
+             variant_entries += dispatch_units[u].dispatch_addrs.size();
+         const std::string variant_note = variant_entries
+             ? fmt::format(", plus {} in segment variants", variant_entries) : std::string();
++        if (unit_outputs) {
++            std::string error = write_units(unit_outputs, std::getenv("PSXRECOMP_HOT"), unit_decls, all_gen_funcs, dispatch_source);
++            if (!error.empty()) { fmt::print(stderr, "ERROR: {}\n", error); return 1; }
++            return 0;
++        }
+         if (write_file_if_changed(dispatch_filename, dispatch_source)) {
+             fmt::print("✓ Dispatch table written ({} entries{})\n\n",
+                        dispatch_addrs.size(), variant_note);
 diff --git a/runtime/include/presentation_gpu.h b/runtime/include/presentation_gpu.h
 index 0293dca..deaf7d4 100644
 --- a/runtime/include/presentation_gpu.h
