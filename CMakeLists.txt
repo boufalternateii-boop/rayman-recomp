@@ -1,8 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 project(PSXTitle C CXX)
 set(PSXRECOMP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/psxrecomp" CACHE PATH "Shared engine")
-# Quick saves of versions 0.1.0 to 0.3.0: the converter changed since, the code it generates did not.
-add_compile_definitions("PSX_STATE_COMPATIBLE_PROFILES=0x8f1e94aau" "PSX_STATE_COMPATIBLE_CODEGEN=0xa94a0179u")
+# Quick saves of version 0.3.0: the converter changed since, the code it generates did not.
+add_compile_definitions("PSX_STATE_COMPATIBLE_PROFILES=0x8f1e94aau")
+set_property(SOURCE "${PSXRECOMP_ROOT}/runtime/src/boot_state.c" "${PSXRECOMP_ROOT}/runtime/src/boot_state_capture_jobs.c" APPEND PROPERTY COMPILE_DEFINITIONS "PSX_STATE_COMPATIBLE_CODEGEN=0xa94a0179u")
 include("${PSXRECOMP_ROOT}/cmake/PsxTitle.cmake")
 set(PSX_TITLE_LAUNCHER_THEME "${CMAKE_CURRENT_SOURCE_DIR}/launcher/theme.ini")
 # Optional artwork of your own; none is included here.
