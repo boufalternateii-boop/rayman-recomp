@@ -11,6 +11,7 @@
  * and object activation are untouched (objects already wake 124 px beyond the
  * right edge and 284 px beyond the left one). */
 #include "rayman_view.h"
+#include "turbo_loads_gate.h"
 
 #include "cpu_state.h"
 #include "gpu.h"
@@ -35,6 +36,8 @@ typedef struct CPUState Cpu;
 static int s_active;        /* base services running */
 static int s_wide;          /* widescreen feature selected */
 static int s_level;         /* the level loop owns the screen */
+static int s_leaving;       /* it no longer does, but its last picture is still shown */
+static uint32_t s_left_at;
 static uint32_t s_sprite_arena, s_bank_arena;
 
 /* ---- Background art ---- */
@@ -584,9 +587,18 @@ static void on_draw_map(Cpu *cpu, uint32_t a) {
     s_map_y = rd16(RM_YMAP);
     (void)cpu; (void)a;
     mark_role(ROLE_WORLD);
+    s_leaving = 0;
     s_level = 1; /* before this frame's first GP0 word */
 }
-static void on_menu_loop(Cpu *cpu, uint32_t a) { (void)cpu; (void)a; s_level = 0; }
+/* The next screen is drawn while the level's last picture is shown. That
+ * picture stays wide until the second drawing, when the first one appears. */
+static void leave_level(void) {
+    if (!s_level) return;
+    s_level = 0;
+    s_leaving = 2;
+    s_left_at = psx_mod_read_word(RM_VSYNC_COUNT);
+}
+static void on_menu_loop(Cpu *cpu, uint32_t a) { (void)cpu; (void)a; leave_level(); }
 
 static void on_load_fond(Cpu *cpu, uint32_t a) { (void)cpu; (void)a; s_fond_dirty = 1; }
 
@@ -666,7 +678,12 @@ static void on_draw_otag(Cpu *cpu, uint32_t a) {
     s_uploading = 0;
     water_end();
     restore_camera();
-    if (cpu->gpr[31] != RM_LEVEL_DRAW_RETURN) { s_level = 0; s_role_count = s_water_count = 0; return; }
+    if (cpu->gpr[31] != RM_LEVEL_DRAW_RETURN) {
+        leave_level();
+        if (s_leaving) --s_leaving;
+        s_role_count = s_water_count = 0;
+        return;
+    }
     const uint32_t display = ot - RM_D_OT, slot = display == RM_DISPLAYS ? 0u : 1u;
     if (display != RM_DISPLAYS && display != RM_DISPLAYS + RM_DISPLAY_STRIDE) { s_role_count = s_water_count = 0; return; }
 
@@ -735,14 +752,18 @@ static void on_cull(Cpu *cpu, uint32_t a) {
     if (reach > 0 && cpu->gpr[2] > 640u && cpu->gpr[2] <= 640u + (uint32_t)reach) cpu->gpr[2] = 640u;
 }
 
-static int native_scene(void) { return !s_level; }
+static int native_scene(void) {
+    /* A screen that is not drawn (a video) shows up without the second drawing. */
+    if (s_leaving && psx_mod_read_word(RM_VSYNC_COUNT) - s_left_at > 8u) s_leaving = 0;
+    return !s_level && !s_leaving;
+}
 
 /* ---- Lifecycle ---- */
 
 static void view_reset(void) {
     rv_menu_ready(0);
     rv_interp_deactivate();
-    s_active = s_wide = s_level = 0;
+    s_active = s_wide = s_level = s_leaving = 0;
     s_sprite_arena = s_bank_arena = 0;
     s_role_count = s_upload_count = s_uploading = s_camera_moved = s_water_count = s_water_open = 0;
     s_fond_ok = 0;
@@ -807,6 +828,10 @@ static void view_activate(void) {
     char aspect[16], rate[16];
     base_activate();
     if (!s_active) return;
+    /* Loads run as fast as the PC can; the game sees the same frames, disc and
+     * interrupts. It never reads data while the player has control. */
+    (void)psx_mod_set_load_acceleration(0u, 0u);
+    turbo_loads_gate_set_reads(3);
     for (size_t i = 0; i < sizeof k_hooks / sizeof k_hooks[0]; ++i)
         (void)psx_mod_register_function_entry_plugin(PLUGIN, k_hooks[i].address, k_hooks[i].callback);
     (void)psx_mod_register_instruction_plugin(PLUGIN, 0x8013A520u, 0x2C420281u, on_cull);

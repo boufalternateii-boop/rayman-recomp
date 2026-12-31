@@ -2,8 +2,10 @@
 //   RaymanRecomp.exe                                    open the build window
 //   RaymanRecomp.exe --prepare --game=<.cue> [--data <folder>] [--jobs N]
 //   RaymanRecomp.exe --warm                             read the tools into memory; the build window does this when it opens
+//   RaymanRecomp.exe --look <folder> --game=<.cue>     only make the menus' logo, cover and letters
 //   RaymanRecomp.exe --play [--game=<.cue>] [--data <folder>]
 // --prepare opens no window and prints "progress 0.4 Text" lines (docs of RecompLauncher, `prepare`).
+#include "look.h"
 #include <windows.h>
 #include <bcrypt.h>
 #include <algorithm>
@@ -98,7 +100,7 @@ static fs::path data_track(const fs::path &disc) {
     return bin;
 }
 struct Disc {
-    std::ifstream f; int size = 2048, skip = 0;
+    std::ifstream f; int size = 2048, skip = 0; bool quiet = false;
     explicit Disc(const fs::path &p) : f(p, std::ios::binary) {
         unsigned char h[16] = {}; f.read((char *)h, 16);
         static const unsigned char sync[12] = {0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0};
@@ -106,7 +108,7 @@ struct Disc {
     }
     string sectors(unsigned at, unsigned bytes) {
         string s;
-        for (; s.size() < bytes; ++at) { char b[2048]; f.clear(); f.seekg((std::streamoff)at * size + skip); if (!f.read(b, 2048)) wrong("The disc image is incomplete."); s.append(b, 2048); }
+        for (; s.size() < bytes; ++at) { char b[2048]; f.clear(); f.seekg((std::streamoff)at * size + skip); if (!f.read(b, 2048)) { if (quiet) return {}; wrong("The disc image is incomplete."); } s.append(b, 2048); }
         s.resize(bytes); return s;
     }
 };
@@ -128,6 +130,25 @@ static string read_boot(const fs::path &disc) {
     wrong("This is not the USA version of Rayman (SLUS-00005).");
 }
 
+// Any file of the disc by its path; empty when it is not there or cannot be read. Nothing is reported: only for extras.
+static string read_file(const fs::path &disc, const string &path) {
+    std::error_code ec; if (disc.empty() || !fs::exists(disc, ec)) return {};
+    Disc d(data_track(disc)); d.quiet = true; const string v = d.sectors(16, 2048); if (v.size() < 2048) return {};
+    unsigned at = le32(v, 158), bytes = std::min(le32(v, 166), 65536u);
+    for (size_t from = 0;;) {
+        const size_t slash = path.find('/', from); const string want = path.substr(from, slash - from), dir = d.sectors(at, bytes); bool found = false;
+        for (size_t i = 0; i + 33 < dir.size();) {
+            const unsigned n = (unsigned char)dir[i]; if (!n) { i = (i / 2048 + 1) * 2048; continue; }
+            const string name = dir.substr(i + 33, (unsigned char)dir[i + 32]);
+            if (name.substr(0, name.find(';')) == want) { at = le32(dir, i + 2); bytes = std::min(le32(dir, i + 10), 4u << 20); found = true; break; }
+            i += n;
+        }
+        if (!found) return {};
+        if (slash == string::npos) return d.sectors(at, bytes);
+        from = slash + 1;
+    }
+}
+
 // Reads files front to back, so that what uses them next finds them in memory. A program that loads by itself is read
 // in small pieces all over the file, which takes a hard disk many times as long.
 static void warm(const fs::path &folder, const wstring &kinds) {
@@ -138,6 +159,10 @@ static void warm(const fs::path &folder, const wstring &kinds) {
         if (h == INVALID_HANDLE_VALUE) continue;
         DWORD n; while (ReadFile(h, b.data(), (DWORD)b.size(), &n, 0) && n) {} CloseHandle(h);
     }
+}
+
+static bool look(const fs::path &disc, const fs::path &assets) {
+    try { return make_look([&](const char *p) { return read_file(disc, p); }, assets); } catch (...) { return false; }
 }
 
 // ---- Building ----
@@ -191,6 +216,9 @@ static int prepare(const fs::path &base, const fs::path &data, const fs::path &d
             if (f.is_directory()) fs::create_directories(to, x); else { fs::copy_file(f.path(), to, fs::copy_options::overwrite_existing, x); if (x && files.empty()) files = utf8(to.wstring()); }
         }
         fs::create_directories(game / L"saves", e); fs::remove(fresh, e);
+        // The look of the menus comes from the player's disc. They work without it.
+        fs::path from = disc; if (from.empty()) { string s = slurp(game / L"disc.cfg"); while (!s.empty() && (unsigned char)s.back() <= ' ') s.pop_back(); from = wide(s); }
+        look(from, game / L"assets");
     });
     for (auto &t : pool) t.join();
     if ((!reason.empty() || converted) && jobs > 1) {       // most likely out of memory: once more, one piece at a time
@@ -236,17 +264,18 @@ static int play(const fs::path &data, const fs::path &disc) {
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int n = 0; wchar_t **a = CommandLineToArgvW(GetCommandLineW(), &n);
     wchar_t self[32768]; GetModuleFileNameW(0, self, 32768); const fs::path base = fs::path(self).parent_path();
-    fs::path data, disc; bool make = false, go = false, args_warm = false; int jobs = 0;
+    fs::path data, disc, picture; bool make = false, go = false, args_warm = false; int jobs = 0;
     wchar_t env[32768]; if (const DWORD k = GetEnvironmentVariableW(L"RECOMPLAUNCHER_DATA", env, 32768); k && k < 32768) data = env;
     for (int i = 1; i < n; ++i) {
         const wstring x = a[i]; auto value = [&](const wchar_t *name, wstring &to) {
             const wstring k = name; if (x == k && i + 1 < n) { to = a[++i]; return true; } if (x.rfind(k + L"=", 0) == 0) { to = x.substr(k.size() + 1); return true; } return false; };
         wstring v;
         if (x == L"--prepare") make = true; else if (x == L"--warm") args_warm = true; else if (x == L"--play") go = true;
-        else if (value(L"--game", v)) disc = v; else if (value(L"--data", v)) data = v; else if (value(L"--jobs", v)) jobs = _wtoi(v.c_str());
+        else if (value(L"--look", v)) picture = v; else if (value(L"--game", v)) disc = v; else if (value(L"--data", v)) data = v; else if (value(L"--jobs", v)) jobs = _wtoi(v.c_str());
     }
     if (data.empty()) data = base; else data = fs::absolute(data);
     if (!disc.empty()) disc = fs::absolute(disc);
+    if (!picture.empty()) return look(disc, picture) ? 0 : 1;
     if (args_warm) { warm(base / L"kit/bin", L".dll.exe"); warm(base / L"kit/lib", L".a"); return 0; }
     if (make) {                                 // when this ends, however it ends, so does everything it started
         g_job = CreateJobObjectW(0, 0); JOBOBJECT_EXTENDED_LIMIT_INFORMATION l{}; l.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;

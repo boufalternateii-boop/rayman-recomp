@@ -13,6 +13,9 @@ Builds a native Windows version of the PlayStation game **Rayman (USA, SLUS-0000
 - **Widescreen**: levels show more of the map, up to 21:9, with nothing stretched. Parallax backgrounds, weather and the score display are extended to match. Menus, the world map, videos and rooms only one screen wide stay 4:3.
 - **Smooth motion**: extra images between the game's own 60 per second, for displays faster than 60 Hz. Game speed and physics do not change. Needs OpenGL.
 - **Launcher and in-game menu**: press F10, or Select + left stick click, to change both while playing.
+- **Rewind**: hold F8, or Select + right stick click, and the level runs backwards like a tape; let go to play on from there. Switch it on in Settings.
+- **Fast loading**: levels load as fast as your PC can.
+- **The game's own look**: the logo and lettering of the menus are made from your disc when the game is built. None of it is in this repository.
 - Nearest-neighbour scaling, memory cards, controllers and quick saves.
 
 ## Set it up
@@ -48,6 +51,7 @@ It fetches PSXRecomp and recomp-ui at fixed versions, applies the changes in `pa
 | Path | Contents |
 |---|---|
 | `src/mods` | Widescreen, frame interpolation and menu code |
+| `src/setup` | The build program, and what makes the logo and lettering from the disc (`look.cpp`) |
 | `patches` | Changes to PSXRecomp, recomp-image-core and recomp-ui |
 | `game.toml`, `title.toml`, `seeds` | Settings and function addresses for the recompiler |
 | `launcher/theme.ini` | Launcher colours. Your own `logo.tga` and `rayman.ttf` can go beside it |

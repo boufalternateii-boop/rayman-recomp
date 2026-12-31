@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 /* ---- Guest globals ---- */
+#define RM_VSYNC_COUNT 0x801CF2CCu /* PsyQ VSync count */
 #define RM_CURRENT_DISPLAY 0x801CEE7Cu
 #define RM_DISPLAYS        0x801E6520u
 #define RM_DISPLAY_STRIDE  27836u
@@ -13,6 +14,11 @@
 #define RM_NUM_LEVEL       0x801F9A68u
 #define RM_OBJ_SCREEN_X    34u /* inside one Obj */
 #define RM_OBJ_SCREEN_Y    36u
+#define RM_OBJ_ANIMATIONS  4u
+#define RM_OBJ_ANIM        84u
+#define RM_OBJ_FLAGS       108u /* bit 14: drawn mirrored */
+#define RM_DISPLAY2        0x8013A49Cu
+#define RM_DISPLAY2_END    0x8013A770u
 #define RM_OBJ_TYPE        99u
 #define RM_TYPE_WATER      157u /* one of five pieces of rising water */
 #define RM_WATER_PERIOD    505

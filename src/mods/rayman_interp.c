@@ -42,6 +42,8 @@ typedef struct Quad {
     int8_t semi;
     uint8_t flags;
     uint64_t key;              /* 0: no identity of its own */
+    uint32_t anim;             /* a character's part: which animation, and which way round */
+    int16_t obj_x, obj_y;      /* and where its character stands on the screen */
 } Quad;
 
 typedef struct Frame {
@@ -79,6 +81,8 @@ static PsxPresentationMaterial *s_mats;
 /* Object identity of each POLY_FT4 in the frame under construction. */
 static uint64_t s_poly_key[RM_POLY_MAX];
 static uint32_t s_object, s_part;
+static uint32_t s_poly_anim[RM_POLY_MAX];
+static int16_t s_poly_x[RM_POLY_MAX], s_poly_y[RM_POLY_MAX];
 
 static _Atomic uint64_t st_frames, st_refused, st_pairs, st_built, st_failed, st_presents,
     st_latched, st_quads, st_matched, st_last_op;
@@ -97,11 +101,20 @@ void rv_interp_object(uint32_t object) {
 static void on_fixed(struct CPUState *cpu, uint32_t a) { (void)cpu; (void)a; s_object = 0; }
 
 static void on_sprite(struct CPUState *cpu, uint32_t a) {
-    (void)cpu; (void)a;
+    (void)a;
     const uint32_t i = psx_mod_read_half(RM_POLY_COUNT);
     if (i >= RM_POLY_MAX || !s_object) return;
     if (s_poly_key[i]) return;
-    s_poly_key[i] = 0x100000000000ull | ((uint64_t)s_object << 12) | (++s_part & 0xFFFu);
+    /* An animation has a fixed list of parts, and display2 skips the empty ones:
+     * counting what it draws would give a hand the number of a foot one frame
+     * later. Its own loop counter (s5) names the part. */
+    const uint32_t from = cpu->gpr[31];
+    const uint32_t part = from > RM_DISPLAY2 && from < RM_DISPLAY2_END ? cpu->gpr[21] & 0x7FFu : 0x800u | (++s_part & 0x7FFu);
+    s_poly_key[i] = 0x100000000000ull | ((uint64_t)s_object << 12) | part;
+    s_poly_anim[i] = (psx_mod_read_word(s_object + RM_OBJ_ANIMATIONS) << 8) ^
+                     (psx_mod_read_word(s_object + RM_OBJ_FLAGS) << 17 & 0x80000000u) ^ psx_mod_read_byte(s_object + RM_OBJ_ANIM);
+    s_poly_x[i] = (int16_t)psx_mod_read_half(s_object + RM_OBJ_SCREEN_X);
+    s_poly_y[i] = (int16_t)psx_mod_read_half(s_object + RM_OBJ_SCREEN_Y);
 }
 
 /* ---- Previous-frame lookup ---- */
@@ -143,6 +156,9 @@ typedef struct Recorder {
     int base;                  /* output column of native column 0 */
     double cam_x, cam_y;       /* previous minus current, output space */
     double last_x, last_y;     /* motion of the last ordinary quad */
+    double view_x;             /* the part of cam_x that is the view sliding */
+    uint32_t anim;             /* of the node being read, with its character's place */
+    int obj_x, obj_y;
 } Recorder;
 
 static void shift_quad(Quad *q, double dx, double dy) {
@@ -172,6 +188,33 @@ static void set_clip(const Recorder *r, Quad *q) {
     q->clip[3] = (int16_t)(r->clip[3] - f->native_y);
 }
 
+static int same_picture(const Quad *a, const Quad *b) {
+    return a->texpage == b->texpage && a->clut == b->clut &&
+           !memcmp(a->u, b->u, sizeof a->u) && !memcmp(a->v, b->v, sizeof a->v);
+}
+
+/* The part this one was in the previous frame. While an animation runs that is
+ * the part with its number. In another animation, or turned round, the numbers
+ * mean something else: then it is the same character's part with the same
+ * picture, the nearest one if there are two. `body` is a part of the character
+ * in the previous frame, whichever, or NULL. */
+static const Quad *previous_part(const Recorder *r, const Quad *q, const Quad **body) {
+    const Quad *p = find_previous(r->old, q->key);
+    *body = p;
+    if (!q->anim || (p && p->anim == q->anim)) return p;
+    const Quad *best = NULL;
+    double least = 1e9;
+    for (uint32_t i = 0; i < r->old->count; ++i) {
+        const Quad *o = &r->old->quads[i];
+        if (!o->key || (o->key ^ q->key) >> 12) continue;
+        *body = o;
+        if (!same_picture(o, q)) continue;
+        const double far = fabs(o->x[0] - q->x[0] - (o->obj_x - q->obj_x)) + fabs(o->y[0] - q->y[0] - (o->obj_y - q->obj_y));
+        if (far < least) { least = far; best = o; }
+    }
+    return best;
+}
+
 static void set_motion(Recorder *r, Quad *q, int move) {
     double dx = 0, dy = 0;
     if (r->old) {
@@ -190,8 +233,12 @@ static void set_motion(Recorder *r, Quad *q, int move) {
             }
         }
         else if (move == MOVE_KEY) {
-            const Quad *p = find_previous(r->old, q->key);
+            const Quad *body, *p = previous_part(r, q, &body);
             dx = r->cam_x; dy = r->cam_y;
+            if (!p && body && body->anim) {      /* new in this picture: it comes along with its body */
+                const double mx = body->obj_x - q->obj_x + r->view_x, my = body->obj_y - q->obj_y;
+                if (fabs(mx - dx) <= OBJECT_STEP && fabs(my - dy) <= OBJECT_STEP) { dx = mx; dy = my; }
+            }
             if (p && ((p->flags ^ q->flags) & (Q_TEX | Q_COVER)) == 0) {
                 const double mx = (p->x[0] + p->x[3] - q->x[0] - q->x[3]) * 0.5;
                 const double my = (p->y[0] + p->y[3] - q->y[0] - q->y[3]) * 0.5;
@@ -200,8 +247,7 @@ static void set_motion(Recorder *r, Quad *q, int move) {
                 if (fabs(mx - dx) <= OBJECT_STEP && fabs(my - dy) <= OBJECT_STEP) {
                     atomic_fetch_add(&st_matched, 1);
                     dx = mx; dy = my;
-                    if (p->texpage == q->texpage && p->clut == q->clut &&
-                        !memcmp(p->u, q->u, sizeof p->u) && !memcmp(p->v, q->v, sizeof p->v)) {
+                    if (same_picture(p, q)) {
                         /* Same picture: scaling sprites change size smoothly too. */
                         memcpy(q->ox, p->x, sizeof q->ox);
                         memcpy(q->oy, p->y, sizeof q->oy);
@@ -348,6 +394,7 @@ static int record_node(Recorder *r, const uint32_t *w, unsigned n, int move, uin
             if ((r->e1 & 0x200u) && (gouraud || (tex && !(op & 1u)))) q->flags |= Q_DITHER;
             q->window = r->e2;
             q->key = key ? key + ((uint64_t)i << 48) : 0;
+            q->anim = r->anim; q->obj_x = (int16_t)r->obj_x; q->obj_y = (int16_t)r->obj_y;
             set_clip(r, q);
             if (is_dark(key)) q->flags |= Q_EXACT;
             if (!tex && count == 4u && !is_dark(key) && cover(r, q)) set_cover_motion(r, q, move);
@@ -425,7 +472,8 @@ static int record(Frame *f, const RvFrameInfo *info, uint32_t ot) {
         r.old = old;
         f->paired = 1;
         f->prev_native_x = old->native_x; f->prev_native_y = old->native_y;
-        r.cam_x = dx + (old->wide.view_shift - f->wide.view_shift);
+        r.view_x = old->wide.view_shift - f->wide.view_shift;
+        r.cam_x = dx + r.view_x;
         r.cam_y = dy;
         index_previous(old);
     } else {
@@ -450,6 +498,7 @@ static int record(Frame *f, const RvFrameInfo *info, uint32_t ot) {
             int move = MOVE_CAMERA;
             uint64_t key = 0;
             const int poly = rv_poly_index(info->display, node);
+            r.anim = 0;
             if (poly >= 0) {
                 if ((uint32_t)poly >= info->mosaic_first && (uint32_t)poly < info->mosaic_end) {
                     move = MOVE_FOND; /* scrolls slower than the scenery */
@@ -458,6 +507,7 @@ static int record(Frame *f, const RvFrameInfo *info, uint32_t ot) {
                 else if (rv_poly_is_fixed((uint32_t)poly)) move = MOVE_STILL;
                 else if (s_poly_key[poly]) {
                     move = MOVE_KEY; key = s_poly_key[poly];
+                    r.anim = s_poly_anim[poly] | 1u << 30; r.obj_x = s_poly_x[poly]; r.obj_y = s_poly_y[poly];
                 }
             } else if (node >= sprites && node < sprites + info->sprite_bytes) {
                 move = (words[0] >> 24) == 0x7Du ? MOVE_CAMERA : (words[0] >> 24) == 0x60u ? MOVE_STILL : MOVE_LAST;

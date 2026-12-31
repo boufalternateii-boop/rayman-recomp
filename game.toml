@@ -93,6 +93,19 @@ bios_hle = true
 debug_port = 4370
 overlay_cache = true
 
+# Waiting loops are skipped to the next device event; guest time and every interrupt stay where they were.
+#   0x80131DB8  FUN_8019F8D0 (Ubi Soft logo) calls it until the sound's CD track has ended. It returns one RAM word that
+#               only the CD callback changes; no stores, no device reads. Unskipped it took more than a whole core and the sound broke up.
+#   0x80132EBC  PS1_ReadVideoFile: while (StGetNext(..)); a pass without a finished frame reads RAM the disc interrupt fills.
+#   0x801333D0  PS1_LoadFiles: while (CdReadSync(1, 0) > 0); reads the remaining sectors (disc interrupt) and the VSync
+#               count (VBlank interrupt); its stores are spills of registers that do not change.
+#   v_wait      PsyQ frame wait. 0x801B9574 lowers the timeout at 16(sp) and tests it for -1, the only exit that depends on
+#               it; 0x801B95AC reads the VSync count, which only the VBlank interrupt changes, and goes back.
+idle_skip = true
+idle_skip_poll_sites = ["0x80131DB8", "0x80132EBC", "0x801333D0"]
+idle_skip_store_counters = true
+idle_skip_store_counter_sites = ["0x801B9574", "0x801B95AC"]
+
 [video]
 antialiasing = false        # nearest-neighbour scaling
 antialiasing_mode = "off"

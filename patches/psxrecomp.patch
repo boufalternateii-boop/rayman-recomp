@@ -444,6 +444,45 @@ index 12a9244..f2234f5 100644
          if (write_file_if_changed(dispatch_filename, dispatch_source)) {
              fmt::print("✓ Dispatch table written ({} entries{})\n\n",
                         dispatch_addrs.size(), variant_note);
+diff --git a/runtime/include/host_vblank.h b/runtime/include/host_vblank.h
+index 671d76a..f5ce377 100644
+--- a/runtime/include/host_vblank.h
++++ b/runtime/include/host_vblank.h
+@@ -13,6 +13,10 @@ extern "C" {
+ #endif
+ /* 1 and the last vblank time / refresh period (ns), or 0 when unknown. */
+ int psx_host_vblank(uint64_t *last_vblank_ns, uint64_t *period_ns);
++
++/* The refresh rate Windows has set for the monitor this window (HWND) is on;
++ * 0 elsewhere or when unknown. SDL can keep reporting an earlier mode. */
++double psx_host_monitor_hz(void *hwnd);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/runtime/include/present_thread.h b/runtime/include/present_thread.h
+index ca8dc0f..1ec47f5 100644
+--- a/runtime/include/present_thread.h
++++ b/runtime/include/present_thread.h
+@@ -29,7 +29,7 @@
+ extern "C" {
+ #endif
+ 
+-#define PT_MAX_SLOTS 4
++#define PT_MAX_SLOTS 6
+ 
+ /* Present thread: make the present context current (current != 0, return 0 on
+  * failure: pt_start then fails) or release it (current == 0). */
+@@ -76,6 +76,10 @@ int  pt_submit(void *ready, void **next_done, uint64_t *wait_ns);
+  * it is always presented, at at_ns or later. */
+ int  pt_submit_at(void *ready, void **next_done, uint64_t *wait_ns,
+                   uint64_t at_ns, uint64_t expire_ns);
++/* 1 (default): a timed optional image is superseded only by an image due no
++ * later than itself, and optional images may queue behind one another. 0: any
++ * newer submission supersedes it, and it is only accepted into an empty queue. */
++void pt_set_time_order(int on);
+ /* Producer: wait until nothing is queued or presenting. */
+ void pt_drain(void);
+ 
 diff --git a/runtime/include/presentation_gpu.h b/runtime/include/presentation_gpu.h
 index 0293dca..deaf7d4 100644
 --- a/runtime/include/presentation_gpu.h
@@ -459,6 +498,53 @@ index 0293dca..deaf7d4 100644
  /* Transfer user to callback on success. The ordered render-thread record
   * captures resources before subsequent native drawing, then calls ready on
   * the GL owner. Bounded to four queued captures. Zero means no transfer.
+diff --git a/runtime/include/psx_rewind.h b/runtime/include/psx_rewind.h
+index c6a119f..5dcdf32 100644
+--- a/runtime/include/psx_rewind.h
++++ b/runtime/include/psx_rewind.h
+@@ -58,6 +58,27 @@ int  psx_rewind_is_open(void);
+ /* 1 while open or slide animation still visible. */
+ int  psx_rewind_needs_present(void);
+ 
++/* The film: while Rewind records, the renderer hands over every other native
++ * image it shows, at the console's own line count. With a film the Rewind
++ * control winds it back full screen for as long as it is held and the game
++ * goes on from the picture it is let go at; a tap pauses the tape instead,
++ * to wind with left and right. Without one (another renderer) the strip of
++ * snapshots is shown. Any thread may push. */
++#define PSX_REWIND_FILM_H     240
++#define PSX_REWIND_FILM_MAX_W 640
++#define PSX_REWIND_FILM_NONE  0xffffffffu
++/* The point in time of the frame now being presented, when it belongs on the
++ * film; PSX_REWIND_FILM_NONE otherwise. */
++uint32_t psx_rewind_film_tick(void);
++void psx_rewind_film_push(uint32_t tick, const uint8_t *rgba_bottom_up, int w, int h);
++int  psx_rewind_film_open(void);       /* the film, not the strip, is on screen */
++/* One step of the open tape. held: the Rewind control itself. */
++void psx_rewind_film_nav(int held, int left, int right, int play, int cancel, uint32_t now_ms);
++/* The sound of the tape: feed what is played, take what the tape plays now
++ * (stereo frames; silence while it stands still). */
++void psx_rewind_film_audio_push(const int16_t *stereo, int frames);
++int  psx_rewind_film_audio_take(int16_t *stereo, int frames);
++
+ /* Guest vblank: bump frame counter / schedule capture when not paused. */
+ void psx_rewind_note_frame(void);
+ 
+diff --git a/runtime/include/turbo_loads_gate.h b/runtime/include/turbo_loads_gate.h
+index b25c3f3..9a3c23e 100644
+--- a/runtime/include/turbo_loads_gate.h
++++ b/runtime/include/turbo_loads_gate.h
+@@ -29,6 +29,10 @@ typedef struct TurboLoadsGate {
+ } TurboLoadsGate;
+ 
+ void turbo_loads_gate_reset(TurboLoadsGate *g);
++/* Data-read vblanks that engage it, 1..TURBO_LOADS_WINDOW; 0 = the default,
++ * TURBO_LOADS_WINDOW_READS. For a title that never reads data while the player
++ * has control, so that a load need not be watched for most of a second first. */
++void turbo_loads_gate_set_reads(int reads);
+ /* One vblank. data_read: the drive delivered data sectors this vblank (not XA
+  * audio, not CD-DA). load_hold: the drive's load-in-progress tail (burst gap)
+  * outside XA streaming. Returns 1 while Fast Loading should run. */
 diff --git a/runtime/runtime.cmake b/runtime/runtime.cmake
 index 4d4d0ae..6a706b7 100644
 --- a/runtime/runtime.cmake
@@ -481,8 +567,98 @@ index 4d4d0ae..6a706b7 100644
          recomp_target_launcher_ui(${target} ${_psx_recomp_ui_args})
          target_compile_definitions(${target} PRIVATE
              RECOMP_UI_PSX_HAS_REWIND=$<BOOL:${PSXRECOMP_HAS_RBENGINE_SNAP}>)
+diff --git a/runtime/src/boot_state.c b/runtime/src/boot_state.c
+index 20930f8..0f454bb 100644
+--- a/runtime/src/boot_state.c
++++ b/runtime/src/boot_state.c
+@@ -129,10 +129,17 @@ __attribute__((constructor)) static void boot_state_profile_override_announce(vo
+ }
+ static int boot_state_profile_override_accepts(uint32_t reserved) {
+     const char *env = getenv(PSX_STATE_PROFILE_OVERRIDE_ENV);
+-    if (!psx_state_profile_override_mode(env)) return 0;
+     const uint32_t saved = reserved ^ psx_mod_memory_layout_cookie() ^ boot_state_ram_cookie() ^
+                            psx_mod_snapshot_layout_cookie();
+     if (saved == PSX_EXECUTION_COOKIE) return 0; /* not a profile-only mismatch */
++#ifdef PSX_STATE_COMPATIBLE_PROFILES
++    /* Earlier releases of the title whose profile differs only in the hash of
++     * sources that still generate the same code (declared by the title). */
++    static const uint32_t compatible[] = { PSX_STATE_COMPATIBLE_PROFILES };
++    for (size_t i = 0; i < sizeof compatible / sizeof compatible[0]; ++i)
++        if (saved == compatible[i]) return 1;
++#endif
++    if (!psx_state_profile_override_mode(env)) return 0;
+     if (!psx_state_profile_override_allows(env, saved)) {
+         fprintf(stderr, "[state] profile override: saved=%08x not in %s=%s (now=%08x)\n",
+                 (unsigned)saved, PSX_STATE_PROFILE_OVERRIDE_ENV, env, (unsigned)PSX_EXECUTION_COOKIE);
+@@ -1414,7 +1421,14 @@ int boot_state_check_buffer(const uint8_t* file, size_t file_len,
+                  (unsigned)h.entry_pc, (unsigned)entry_pc);
+         boot_state_append_reason(reason, reason_cap, part);
+     }
+-    if (h.codegen_hash != (uint32_t)PSX_OVERLAY_CODEGEN_HASH) {
++    int codegen_ok = h.codegen_hash == (uint32_t)PSX_OVERLAY_CODEGEN_HASH;
++#ifdef PSX_STATE_COMPATIBLE_CODEGEN
++    /* Earlier converters of the title that generate the same code (declared by the title). */
++    static const uint32_t same_code[] = { PSX_STATE_COMPATIBLE_CODEGEN };
++    for (size_t i = 0; i < sizeof same_code / sizeof same_code[0]; ++i)
++        codegen_ok |= h.codegen_hash == same_code[i];
++#endif
++    if (!codegen_ok) {
+         snprintf(part, sizeof(part), "codegen_hash=%08X(want %08X)",
+                  (unsigned)h.codegen_hash,
+                  (unsigned)PSX_OVERLAY_CODEGEN_HASH);
+diff --git a/runtime/src/debug_server.c b/runtime/src/debug_server.c
+index c7c69f7..4b90853 100644
+--- a/runtime/src/debug_server.c
++++ b/runtime/src/debug_server.c
+@@ -8799,7 +8799,8 @@ extern int sio_get_pad_mode_locked(int slot);
+  * and the snapshots held, so scripted runs can check capture and opening. */
+ static void handle_rewind_status(int id, const char *json)
+ {
+-    (void)json;
++    extern int g_debug_rewind_hold;
++    g_debug_rewind_hold = json_get_int(json, "hold", g_debug_rewind_hold);
+     send_fmt("{\"id\":%d,\"ok\":true,\"enabled\":%s,\"open\":%s,"
+              "\"title_blocked\":%s,\"snaps\":%u,\"hd_residency_bytes\":%u}\n",
+              id, psx_rewind_enabled() ? "true" : "false",
+@@ -10081,6 +10082,28 @@ static void handle_present_latency(int id, const char *json) {
+     send_fmt("{\"id\":%d,\"ok\":true,%s}", id, buf);
+ }
+ 
++/* {"cmd":"present_log"}: the last swaps as [time, vblank before it, moment
++ * shown, native] in us from the first; "grid":0|1 switches the refresh grid. */
++extern int gl_renderer_present_log(uint32_t i, uint64_t out[4]);
++extern void gl_renderer_refresh_grid_set(int on);
++static void handle_present_log(int id, const char *json) {
++    gl_renderer_refresh_grid_set(json_get_int(json, "grid", -1));
++    const size_t cap = 160000;
++    char *buf = (char *)malloc(cap);
++    if (!buf) { send_err(id, "alloc failed"); return; }
++    size_t n = 0;
++    uint64_t v[4], base = 0;
++    buf[0] = 0;
++    for (uint32_t i = 0; n < cap - 100 && gl_renderer_present_log(i, v); ++i) {
++        if (!base) base = v[1];
++        n += (size_t)snprintf(buf + n, cap - n, "%s[%lld,%lld,%lld,%d]", i ? "," : "",
++            (long long)(v[0] - base) / 1000, (long long)(v[1] - base) / 1000,
++            (long long)(v[2] - base) / 1000, (int)v[3]);
++    }
++    send_fmt("{\"id\":%d,\"ok\":true,\"log\":[%s]}", id, buf);
++    free(buf);
++}
++
+ static void handle_perf(int id, const char *json) {
+     char buf[512];
+     psx_video_telemetry_cadence_json(json_get_int(json, "window_ms", 0), json_get_int(json, "reset", 0),
+@@ -18013,6 +18036,7 @@ static const CmdEntry s_commands[] = {
+     { "pacer_stats",       handle_pacer_stats },
+     { "present_latency",   handle_present_latency },
+     { "vblank_lock",       handle_vblank_lock },
++    { "present_log",       handle_present_log },
+     { "hd_uploads",        handle_hd_uploads },
+     { "fmv_hd",            handle_fmv_hd },
+     { "window_size",       handle_window_size },
 diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
-index ac16272..6d99a29 100644
+index ac16272..d7abdcb 100644
 --- a/runtime/src/gpu_gl_renderer.c
 +++ b/runtime/src/gpu_gl_renderer.c
 @@ -526,7 +526,7 @@ enum {
@@ -494,7 +670,18 @@ index ac16272..6d99a29 100644
  };
  /* GP0(A0) whose payload gpu.c is still streaming into its array (the
   * facade's vram_upload_open, emulation thread), tracked whatever the HD
-@@ -6819,7 +6819,21 @@ int gl_renderer_read_display_hires(int x, int y, int w, int h, uint32_t *out,
+@@ -564,6 +564,10 @@ static GeometryTiming s_geometry_replay_timing;
+  * clock) recorded with the present, and when the native image was handed to
+  * the display (gl_present_swap). */
+ static uint64_t s_present_deadline_record, s_present_deadline_replay, s_native_shown_ns;
++/* The native image's own swap time when the refresh grid moved it, else 0. */
++static uint64_t s_native_swap_ns;
++static int refresh_grid(uint64_t near_ns, uint64_t interval, uint64_t frame, uint64_t *vblank, uint64_t *period);
++static int refresh_grid_slot(const GeometryTiming *timing, unsigned index, PsxPresentationSlot *slot);
+ static _Atomic uint32_t s_native_hold_us;
+ void gl_renderer_set_present_deadline(uint64_t deadline_ns) {
+     s_present_deadline_record = deadline_ns;
+@@ -6819,7 +6823,21 @@ int gl_renderer_read_display_hires(int x, int y, int w, int h, uint32_t *out,
                                  cap_px, ow, oh);
  }
  
@@ -516,7 +703,54 @@ index ac16272..6d99a29 100644
      GL_RT_SYNC("select_texture_bank");
      uint32_t width, height;
      const uint16_t* pixels;
-@@ -9655,7 +9669,7 @@ static void plat_poll_gpu(void) {
+@@ -7000,6 +7018,7 @@ int gl_renderer_get_swap_interval(void) {
+ static void pass_resources_release(void);
+ 
+ static void present_image_ring_gl_forget(void);
++static void film_gl_forget(void);
+ static void fmv_hd_release(void);
+ void gl_renderer_shutdown(void) {
+     gl_renderer_render_thread_stop();   /* drains; the context comes back to this thread */
+@@ -7009,6 +7028,7 @@ void gl_renderer_shutdown(void) {
+     /* After the worker has stopped (it presents, and captures, on its own
+      * thread) and before the context dies: forget the ring's GL names. */
+     present_image_ring_gl_forget();
++    film_gl_forget();
+     s_native_surface_enabled=s_native_surface_pending=0;
+     gl_renderer_clear_hd_texture_cache();
+     pass_resources_release();
+@@ -9573,6 +9593,8 @@ static struct {
+     const uint32_t *px[OVERLAY_COUNT];
+     int w[OVERLAY_COUNT], h[OVERLAY_COUNT];
+     float slide;
++    uint32_t film_tick;
++    int film_open;
+ } s_rth_ov;
+ static int ov_image(int i, const uint32_t **px, int *w, int *h) {
+     if (rth_replaying() && s_rth_ov.valid) {
+@@ -9592,6 +9614,12 @@ static int ov_image(int i, const uint32_t **px, int *w, int *h) {
+ static float ov_rewind_slide(void) {
+     return (rth_replaying() && s_rth_ov.valid) ? s_rth_ov.slide : psx_rewind_slide();
+ }
++static uint32_t ov_film_tick(void) {
++    return (rth_replaying() && s_rth_ov.valid) ? s_rth_ov.film_tick : psx_rewind_film_tick();
++}
++static int ov_film_open(void) {
++    return (rth_replaying() && s_rth_ov.valid) ? s_rth_ov.film_open : psx_rewind_film_open();
++}
+ static int ov_needs_present(void) {
+     return (rth_replaying() && s_rth_ov.valid) ? s_rth_ov.needs_present
+                                                : host_osd_needs_present();
+@@ -9623,7 +9651,7 @@ enum { PLAT_N = 600, PLAT_Q = 8 };
+ typedef struct PresentLat { _Atomic int32_t emu, queue, replay, shown, gpu; } PresentLat;
+ static PresentLat s_plat[PLAT_N];
+ static _Atomic uint32_t s_plat_n;            /* samples started (render thread) */
+-static uint64_t s_pts_deadline[PT_MAX_SLOTS];
++static uint64_t s_pts_deadline[PT_MAX_SLOTS], s_pts_content[PT_MAX_SLOTS];
+ static uint32_t s_pts_sample[PT_MAX_SLOTS];  /* sample index + 1, 0 = none */
+ static uint64_t s_present_record_replay, s_present_start_replay;
+ static struct { GLuint q; uint32_t sample; uint64_t deadline, cpu_issue; int64_t gpu_issue; int busy; } s_plat_q[PLAT_Q];
+@@ -9655,7 +9683,7 @@ static void plat_poll_gpu(void) {
   * native frames handed over more than 1.5 ms after their deadline, where the
   * time after the deadline went (per op kind; "other" = idle, wake-up, ticks). */
  enum { OPR_N = 2048, OP_KINDS = 64 };
@@ -525,7 +759,239 @@ index ac16272..6d99a29 100644
  static struct { uint64_t t0, t1; uint32_t op; } s_opr[OPR_N];
  static uint32_t s_opr_n;
  /* Present op stage stamps (render thread): 0 start, 1 batches flushed,
-@@ -10384,7 +10398,8 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
+@@ -9714,7 +9742,19 @@ int gl_renderer_native_present_phase(uint64_t *phase_ns, uint64_t *period_ns, ui
+     return 1;
+ }
+ static uint64_t s_vb_ref, s_vb_last_idx;
+-static void vblank_note_present(int native) {
++/* The last swaps, for {"cmd":"present_log"}: when, the vblank before it, and
++ * the moment of motion the image shows. */
++enum { PLOG_N = 2048 };
++static struct { uint64_t t, vb, content; int native; } s_plog[PLOG_N];
++static _Atomic uint32_t s_plog_n;
++int gl_renderer_present_log(uint32_t i, uint64_t out[4]) {
++    const uint32_t n = atomic_load(&s_plog_n), k = n < PLOG_N ? n : PLOG_N;
++    if (i >= k) return 0;
++    const uint32_t j = (n - k + i) % PLOG_N;
++    out[0] = s_plog[j].t; out[1] = s_plog[j].vb; out[2] = s_plog[j].content; out[3] = (uint64_t)s_plog[j].native;
++    return 1;
++}
++static void vblank_note_present(int native, uint64_t content) {
+     uint64_t vb = 0, period = 0;
+     if (!psx_host_vblank(&vb, &period) || !period) return;
+     const uint64_t t = rt_now_ns();
+@@ -9722,6 +9762,11 @@ static void vblank_note_present(int native) {
+      * before this swap. */
+     if (vb > t) vb -= ((vb - t) / period + 1) * period;
+     atomic_store(&s_vb_period_ns, period);
++    {
++        const uint32_t n = atomic_load(&s_plog_n), j = n % PLOG_N;
++        s_plog[j].t = t; s_plog[j].vb = vb; s_plog[j].content = content; s_plog[j].native = native;
++        atomic_store(&s_plog_n, n + 1);
++    }
+     if (!s_vb_ref || vb < s_vb_ref) s_vb_ref = vb;
+     const uint64_t vb_idx = (uint64_t)(((double)(vb - s_vb_ref)) / (double)period + 0.5);
+     const uint64_t since = t >= vb ? t - vb : 0;
+@@ -9928,7 +9973,7 @@ static void *pt_cb_present(void *user, int slot, void *ready) {
+             SDL_GL_SetSwapInterval(1);
+     }
+     const uint32_t plat_sample = s_pts_sample[slot];
+-    const uint64_t plat_deadline = s_pts_deadline[slot];
++    const uint64_t plat_deadline = s_pts_deadline[slot], plat_content = s_pts_content[slot];
+     s_pts_sample[slot] = 0;
+     if (PRESENT_DIAGNOSTICS && plat_sample)
+         atomic_store(&s_plat[(plat_sample - 1) % PLAT_N].shown, plat_us(rt_now_ns(), plat_deadline));
+@@ -9977,7 +10022,7 @@ static void *pt_cb_present(void *user, int slot, void *ready) {
+     }
+     void *done = p_glFenceSync(PT_SYNC_GPU_COMMANDS_COMPLETE, 0);
+     gl_window_swap();
+-    vblank_note_present(plat_sample != 0);
++    vblank_note_present(plat_sample != 0, plat_content);
+     return done;
+ }
+ 
+@@ -10099,18 +10144,71 @@ static uint64_t native_present_at(uint64_t deadline, uint64_t now) {
+     return at > now ? at : 0;
+ }
+ 
++/* The display's refresh grid. In-between images used to be timed on a grid of
++ * whole intervals of the host clock, unrelated to the real vblank and a little
++ * off its rate: it drifted through the refresh, and near the boundary jitter
++ * put two images in one refresh and none in the next. When the refresh is not
++ * a whole multiple of the game's rate (then the vblank lock in main.cpp owns
++ * the phase) every image is aimed at a fixed phase instead:
++ *  - in-betweens at 40 % of each refresh, showing the motion of that moment;
++ *  - a native image due after 30 % moves to 10 % of the next refresh, so it
++ *    neither replaces the in-between already there nor hides its own first one.
++ * The compositor shows the newest swap of each refresh, so the native image is
++ * what remains on screen whenever an in-between is late. */
++static _Atomic int s_refresh_grid = 1;
++void gl_renderer_refresh_grid_set(int on) {
++    if (on < 0) return;
++    atomic_store(&s_refresh_grid, on != 0);
++    pt_set_time_order(on);
++}
++static int refresh_grid(uint64_t near_ns, uint64_t interval, uint64_t frame, uint64_t *vblank, uint64_t *period) {
++    uint64_t vb = 0, p = 0;
++    if (!atomic_load(&s_refresh_grid) || !interval || s_swap_interval != 0 ||
++        !psx_host_vblank(&vb, &p) || p < 1000000) return 0;
++    const uint64_t off = p > interval ? p - interval : interval - p;
++    if (off * 50 > interval) return 0;               /* a fixed rate, not this display's */
++    const uint64_t part = frame % p, multiple = part < p - part ? part : p - part;
++    if (multiple * 100 <= frame) return 0;
++    if (vb > near_ns) vb -= ((vb - near_ns) / p + 1) * p;
++    else vb += (near_ns - vb) / p * p;
++    *vblank = vb; *period = p;
++    return 1;
++}
++static int refresh_grid_slot(const GeometryTiming *timing, unsigned index, PsxPresentationSlot *slot) {
++    uint64_t vb, p;
++    const uint64_t start = timing->midpoint_ns, span = timing->native_ns - start;
++    if (!refresh_grid(start, timing->interval_ns, span, &vb, &p)) return -1;
++    const uint64_t shown = s_native_swap_ns > start ? s_native_swap_ns : start;
++    uint64_t t = vb + p * 2 / 5;
++    while (t <= shown) t += p;
++    t += (uint64_t)(index - 1) * p;
++    if (t >= timing->native_ns + p / 10) return 0;
++    slot->target_ns = t;
++    slot->expires_ns = t + p / 4;
++    const double at = (double)(t - start) / (double)span;
++    slot->alpha = 0.5 + 0.5 * (at > 1.0 ? 1.0 : at);
++    return 1;
++}
++
+ static void gl_present_swap(void) {
+     uint64_t at = 0;
+     if (s_pt_on && s_present_deadline_replay) {
+         const uint64_t now = rt_now_ns();
+         at = native_present_at(s_present_deadline_replay, now);
+         s_native_shown_ns = at ? at : now;
++        const GeometryTiming *g = &s_geometry_replay_timing;
++        uint64_t vb, p;
++        s_native_swap_ns = 0;
++        if (g->native_ns > g->midpoint_ns &&
++            refresh_grid(s_native_shown_ns, g->interval_ns, g->native_ns - g->midpoint_ns, &vb, &p) &&
++            s_native_shown_ns - vb > p * 3 / 10)
++            at = s_native_swap_ns = vb + p + p / 10;
+         const uint32_t i = atomic_load(&s_plat_n);
+         const uint64_t d = s_present_deadline_replay;
+         const int slot = pt_current();
+         /* The slot's native marker also drives display phase control when
+          * production diagnostic recording is compiled out. */
+-        if (slot >= 0) { s_pts_deadline[slot] = d; s_pts_sample[slot] = PRESENT_DIAGNOSTICS ? i + 1 : 1; }
++        if (slot >= 0) { s_pts_content[slot] = s_native_shown_ns; s_pts_deadline[slot] = d; s_pts_sample[slot] = PRESENT_DIAGNOSTICS ? i + 1 : 1; }
+         if (PRESENT_DIAGNOSTICS) {
+             slow_attribute(d, now);
+             PresentLat *sample = &s_plat[i % PLAT_N];
+@@ -10122,6 +10220,12 @@ static void gl_present_swap(void) {
+             atomic_store(&s_plat_n, i + 1);
+         }
+         s_present_deadline_replay = 0;    /* one native image per present */
++    } else if (s_pt_on) {
++        /* A late frame has no schedule and is shown at once. The in-betweens
++         * after it start from this moment, not from the last scheduled one. */
++        s_native_shown_ns = rt_now_ns();
++        s_native_swap_ns = 0;
++        if (pt_current() >= 0) s_pts_content[pt_current()] = s_native_shown_ns;
+     }
+     gl_present_swap_at(at, 0);
+ }
+@@ -10147,8 +10251,83 @@ int gl_renderer_present_thread_json(char *out, size_t cap) {
+ static void gl_swap_now(int generated);
+ 
+ 
++/* The film Rewind plays backwards (psx_rewind.h): the native image about to be
++ * shown, shrunk to the console's line count, read back through two pack
++ * buffers so that nothing waits for the GPU. */
++static struct {
++    GLuint fbo, tex, pbo[2];
++    int w[2], idx, off;
++    uint32_t tick[2], last;
++} s_film_gl = { .tick = { PSX_REWIND_FILM_NONE, PSX_REWIND_FILM_NONE }, .last = PSX_REWIND_FILM_NONE };
++static void film_gl_forget(void) {
++    memset(&s_film_gl, 0, sizeof s_film_gl);
++    s_film_gl.tick[0] = s_film_gl.tick[1] = s_film_gl.last = PSX_REWIND_FILM_NONE;
++}
++static void film_gl_harvest(int i) {
++    enum { PACK = 0x88EB, READ_ONLY_MAP = 0x88B8 };
++    if (s_film_gl.tick[i] == PSX_REWIND_FILM_NONE) return;
++    p_glBindBuffer(PACK, s_film_gl.pbo[i]);
++    const uint8_t *px = (const uint8_t *)p_glMapBuffer(PACK, READ_ONLY_MAP);
++    if (px) {
++        psx_rewind_film_push(s_film_gl.tick[i], px, s_film_gl.w[i], PSX_REWIND_FILM_H);
++        p_glUnmapBuffer(PACK);
++    }
++    s_film_gl.tick[i] = PSX_REWIND_FILM_NONE;
++}
++static void film_gl_capture(void) {
++    enum { PACK = 0x88EB, STREAM_READ = 0x88E1 };
++    const uint32_t tick = ov_film_tick();
++    if (tick == PSX_REWIND_FILM_NONE || tick == s_film_gl.last || s_film_gl.off || !s_ctx ||
++        !p_glMapBuffer || !p_glUnmapBuffer) return;
++    int ww = 0, wh = 0;
++    SDL_GL_GetDrawableSize(s_win, &ww, &wh);
++    if (ww <= 0 || wh <= 0) return;
++    const int th = PSX_REWIND_FILM_H;
++    int tw = (int)(((long)ww * th + wh / 2) / wh);
++    if (tw > PSX_REWIND_FILM_MAX_W) tw = PSX_REWIND_FILM_MAX_W;
++    if (tw < 16) return;
++    if (!s_film_gl.fbo) {
++        glGenTextures(1, &s_film_gl.tex);
++        glBindTexture(GL_TEXTURE_2D, s_film_gl.tex);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, PSX_REWIND_FILM_MAX_W, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        p_glGenFramebuffers(1, &s_film_gl.fbo);
++        p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_film_gl.fbo);
++        p_glFramebufferTexture2D(PSXGL_FRAMEBUFFER, PSXGL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_film_gl.tex, 0);
++        const GLenum st = p_glCheckFramebufferStatus(PSXGL_FRAMEBUFFER);
++        p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
++        if (st != PSXGL_FRAMEBUFFER_COMPLETE) { s_film_gl.off = 1; return; }
++        p_glGenBuffers(2, s_film_gl.pbo);
++        for (int i = 0; i < 2; ++i) {
++            p_glBindBuffer(PACK, s_film_gl.pbo[i]);
++            p_glBufferData(PACK, (ptrdiff_t)PSX_REWIND_FILM_MAX_W * th * 4, NULL, STREAM_READ);
++        }
++        p_glBindBuffer(PACK, 0);
++    }
++    s_film_gl.last = tick;
++    glDisable(GL_SCISSOR_TEST);
++    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
++    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, s_film_gl.fbo);
++    p_glBlitFramebuffer(0, 0, ww, wh, 0, 0, tw, th, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++    const int cur = s_film_gl.idx;
++    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, s_film_gl.fbo);
++    p_glBindBuffer(PACK, s_film_gl.pbo[cur]);
++    glPixelStorei(GL_PACK_ALIGNMENT, 4);
++    glReadPixels(0, 0, tw, th, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
++    s_film_gl.tick[cur] = tick;
++    s_film_gl.w[cur] = tw;
++    film_gl_harvest(cur ^ 1);
++    s_film_gl.idx = cur ^ 1;
++    p_glBindBuffer(PACK, 0);
++    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
++    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
++}
++
+ static void gl_swap_with_osd(void) {
+     PSTAGE(3);
++    film_gl_capture();
+     openxr_present_native(); /* Copy guest content before host-only overlays. */
+     s_native_surface_pending=0; /* Hold-last/resim cannot reuse a native source. */
+ #ifndef PSX_NO_DEBUG_TOOLS
+@@ -10187,7 +10366,9 @@ static void gl_swap_with_osd(void) {
+                 int vy = (wh > dh) ? ((wh - dh) / 2) : margin;
+                 gl_draw_osd_image(px, ow, oh, dw, dh, vx, vy, ww, wh);
+             }
+-            if (!cap_on && ov_image(2, &px, &ow, &oh) && px) {
++            if (!cap_on && ov_film_open() && ov_image(2, &px, &ow, &oh) && px) {
++                gl_draw_osd_image(px, ow, oh, ww, wh, 0, 0, ww, wh);
++            } else if (!cap_on && ov_image(2, &px, &ow, &oh) && px) {
+                 float slide = ov_rewind_slide();
+                 int dw = ww;
+                 int dh = (wh * oh) / 480;
+@@ -10384,7 +10565,8 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
                                  int apply_gamma, int src_scale) {
      float u0, v0, u1, v1;
      int area = 0;
@@ -535,7 +1001,34 @@ index ac16272..6d99a29 100644
          float rx = (float)(w * src_scale) / (float)lw;
          float ry = (float)(h * src_scale) / (float)lh;
          area = (rx > PRESENT_AREA_MIN_RATIO || ry > PRESENT_AREA_MIN_RATIO);
-@@ -12416,6 +12431,7 @@ static void gl_rth_exec_inner(void *user, const RtCmd *c, const void *payload) {
+@@ -11791,6 +11973,8 @@ typedef struct RthOvHdr {
+     uint64_t present_deadline, record_ns;
+     int32_t needs_present, has, w[OVERLAY_COUNT], h[OVERLAY_COUNT];
+     float   slide;
++    uint32_t film_tick;
++    int32_t film_open;
+     int32_t args[8], nargs;
+ } RthOvHdr;
+ 
+@@ -11813,6 +11997,8 @@ static int rth_record_present(uint16_t op, int n, const int32_t *v) {
+         }
+     }
+     hd.slide = psx_rewind_slide();
++    hd.film_tick = psx_rewind_film_tick();
++    hd.film_open = psx_rewind_film_open();
+     hd.nargs = n;
+     for (int i = 0; i < n && i < 8; i++) hd.args[i] = v[i];
+     size_t bytes = sizeof hd;
+@@ -11866,6 +12052,8 @@ static void rth_present_payload(uint16_t op, const uint8_t *p) {
+     s_rth_ov.valid = 1;
+     s_rth_ov.needs_present = hd.needs_present;
+     s_rth_ov.slide = hd.slide;
++    s_rth_ov.film_tick = hd.film_tick;
++    s_rth_ov.film_open = hd.film_open;
+     for (int i = 0; i < OVERLAY_COUNT; i++)
+         if (hd.has & (1 << i)) {
+             s_rth_ov.px[i] = (const uint32_t *)q;
+@@ -12416,6 +12604,7 @@ static void gl_rth_exec_inner(void *user, const RtCmd *c, const void *payload) {
      case RTH_PRESENTATION_CAPTURE: presentation_gpu_capture_record(payload);break;
      case RTH_SEMI:      glb_set_semi_transparency(v[0], v[1]); break;
      case RTH_DITHER:    glb_set_dither(v[0]); break;
@@ -543,11 +1036,275 @@ index ac16272..6d99a29 100644
      case RTH_MASK:      glb_set_mask_bits(v[0], v[1]); break;
      case RTH_TWIN:      glb_set_texture_window((uint32_t)v[0]); break;
      case RTH_MOD:       glb_set_color_modulation(v[0], v[1], v[2], v[3]); break;
+diff --git a/runtime/src/host_vblank.c b/runtime/src/host_vblank.c
+index ee6a2d4..b9ac834 100644
+--- a/runtime/src/host_vblank.c
++++ b/runtime/src/host_vblank.c
+@@ -1,5 +1,6 @@
+ /* host_vblank.c - see host_vblank.h. */
+ #include "host_vblank.h"
++#include <string.h>
+ 
+ #ifdef _WIN32
+ #define WIN32_LEAN_AND_MEAN
+@@ -39,3 +40,21 @@ int psx_host_vblank(uint64_t *last_vblank_ns, uint64_t *period_ns) {
+     return 0;
+ }
+ #endif
++
++#ifdef _WIN32
++double psx_host_monitor_hz(void *hwnd) {
++    MONITORINFOEXW mi;
++    DEVMODEW mode;
++    const HMONITOR mon = hwnd ? MonitorFromWindow((HWND)hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
++    if (!mon) return 0.0;
++    memset(&mi, 0, sizeof mi);
++    mi.cbSize = sizeof mi;
++    if (!GetMonitorInfoW(mon, (MONITORINFO *)&mi)) return 0.0;
++    memset(&mode, 0, sizeof mode);
++    mode.dmSize = sizeof mode;
++    if (!EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode)) return 0.0;
++    return mode.dmDisplayFrequency > 1 ? (double)mode.dmDisplayFrequency : 0.0;   /* 0, 1: the hardware's default */
++}
++#else
++double psx_host_monitor_hz(void *hwnd) { (void)hwnd; return 0.0; }
++#endif
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index bed0f49..bf8d113 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -38,6 +38,7 @@
+ #include "cdrom.h"
+ #include "mod_resident.h"
+ #include "turbo_loads_gate.h"
++#include "host_vblank.h"
+ #include "fntrace.h"
+ #include "text_xlate.h"
+ #include "boot_state.h"
+@@ -1674,7 +1675,7 @@ static int           g_present_thread = 0;
+ static int           g_render_thread_pref = 0;
+ static int           g_present_thread_pref = 0;
+ static int           g_frame_generation_pref = 0;
+-static int           g_present_thread_slots = 3;
++static int           g_present_thread_slots = 5;   /* native, its in-betweens, and one composing */
+ static int           s_render_thread_tried = 0;
+ static int           g_video_vsync        = 1;
+ static int           g_frame_interpolation = 0; /* retired legacy presentation */
+@@ -4183,6 +4184,16 @@ static void refresh_host_display_cadence(int force_log, int force_probe) {
+             max_hz = psx_sdl_display_max_refresh(disp_idx);
+         }
+     }
++#if defined(_WIN32) && defined(PSX_SDL3)
++    /* SDL reported 60 Hz on a monitor Windows runs at 144: no in-betweens.
++     * Windows' whole number replaces SDL's rate only when they really differ. */
++    const double win_hz = psx_host_monitor_hz(SDL_GetPointerProperty(
++        SDL_GetWindowProperties(sdl_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
++    if (win_hz > 0.0 && std::fabs(win_hz - host_hz) > 1.5) {
++        host_hz = win_hz;
++        if (max_hz < host_hz) max_hz = host_hz;
++    }
++#endif
+     /* Simulated displays (headless tests): PSX_HOST_REFRESH_HZ and
+      * PSX_HOST_REFRESH_MAX_HZ override what SDL reports. */
+     if (const char* e = std::getenv("PSX_HOST_REFRESH_HZ")) {
+@@ -4931,6 +4942,7 @@ static void sdl_audio_pump(bool discard_output = false) {
+ 
+     const int host_frames = (int)spu_output_pop(sdl_audio_buf, (uint32_t)frames);
+     psx_capture_audio(sdl_audio_buf, (uint32_t)host_frames);
++    if (!discard_output) psx_rewind_film_audio_push(sdl_audio_buf, host_frames);
+     if (discard_output) {
+         g_turbo_audio_sink_frames += (uint64_t)host_frames;
+         audio_trace_event(AUDIO_EV_SINK_DROP, (uint32_t)host_frames, 0);
+@@ -9823,7 +9835,11 @@ static void savestate_menu_poll_nav(uint32_t now_ms) {
+     psx_savestate_menu_poll(held, now_ms);
+ }
+ 
++/* Debug server "rewind_status" with "hold": the Rewind control held down. */
++extern "C" int g_debug_rewind_hold;
++int g_debug_rewind_hold = 0;
+ static int rewind_toggle_buttons_down(void) {
++    if (g_debug_rewind_hold) return 1;
+     return hotkey_shortcut_down(PSX_ASSIST_BIND_REWIND, g_hotkey_pad_rewind);
+ }
+ 
+@@ -9921,9 +9937,41 @@ static void rewind_poll_nav(uint32_t now_ms) {
+     const int lx = p1_host_axis_value(nullptr, SDL_CONTROLLER_AXIS_LEFTX);
+     if (lx < -16000) left = 1;
+     if (lx > 16000) right = 1;
++    if (psx_rewind_film_open()) {
++        uint8_t host_keys[SDL_NUM_SCANCODES];
++        psx_keybinds_host_keys(keys, host_keys);
++        const int held = rewind_toggle_buttons_down() ||
++            (kb && host_keymap_down(HOST_KEYMAP_REWIND, host_keys, (int)SDL_GetModState()));
++        /* The Rewind control may share buttons with Cancel (Select + R3). */
++        const int circle = (kb && (keys[SDL_SCANCODE_ESCAPE] || keys[SDL_SCANCODE_BACKSPACE])) || (btn & PAD_CIRCLE) == 0;
++        psx_rewind_film_nav(held, left, right, acc, circle, now_ms);
++        return;
++    }
+     psx_rewind_nav_held(left, right, acc, can, now_ms);
+ }
+ 
++/* What the tape sounds like while it winds, kept a few hundredths of a second
++ * ahead of the speaker. */
++static void rewind_film_sound(void) {
++#ifndef PSX_SDL_NO_AUDIO
++    if (!psx_rewind_film_open() || !sdl_audio_device || !s_drc_ready || audio_legacy_mode()) return;
++    int16_t pcm[1024 * 2];
++    for (int guard = 0; guard < 4; ++guard) {
++        psx_sdl_audio_lock(sdl_audio_device);
++        const double fill = rab_fill_ms(&s_drc);
++        psx_sdl_audio_unlock(sdl_audio_device);
++        if (fill >= 60.0) return;
++        const int frames = psx_rewind_film_audio_take(pcm, 512);
++        if (frames <= 0) return;
++        const int vol = host_volume_get();
++        if (vol < 100) sdl_audio_gain_ramp(pcm, frames, (float)vol / 100.0f, (float)vol / 100.0f);
++        psx_sdl_audio_lock(sdl_audio_device);
++        rab_push(&s_drc, pcm, frames);
++        psx_sdl_audio_unlock(sdl_audio_device);
++    }
++#endif
++}
++
+ static void rewind_pause_present(void) {
+     psx_rewind_present_tick((uint32_t)SDL_GetTicks());
+ #ifndef PSX_SDL_NO_RENDER
+@@ -10210,13 +10258,9 @@ static void rewind_host_pause_loop(void) {
+     psx_local_mouse_reset();
+     freeze_heartbeat_set_paused(1);
+     while (psx_rewind_is_open()) {
+-#ifndef PSX_NO_DEBUG_TOOLS
+-        /* The guest is frozen; keep the debug endpoint live so injected
+-         * input, screenshots and status reads can drive the filmstrip. */
++        /* The guest is paused: keep the opt-in debug endpoint answering, as
++         * host_pause_loop does. A no-op without it. */
+         debug_server_poll();
+-#else
+-        if (g_headless) debug_server_poll();
+-#endif
+         if (g_headless) {
+             rewind_poll_nav((uint32_t)SDL_GetTicks());
+             starvation_watchdog_heartbeat();
+@@ -10249,6 +10293,7 @@ static void rewind_host_pause_loop(void) {
+                 const int repeat = ev.key.repeat ? 1 : 0;
+ #endif
+                 if (!repeat &&
++                    !psx_rewind_film_open() &&      /* there the control is held */
+                     host_keymap_match_event(HOST_KEYMAP_REWIND, (int)key,
+                                             (int)scancode, (int)mod)) {
+                     psx_rewind_toggle();
+@@ -10256,6 +10301,7 @@ static void rewind_host_pause_loop(void) {
+             }
+         }
+         rewind_poll_nav((uint32_t)SDL_GetTicks());
++        rewind_film_sound();
+         rewind_pause_present();
+         starvation_watchdog_heartbeat();
+         SDL_Delay(8);
+@@ -10407,11 +10453,9 @@ static void savestate_menu_host_pause_loop(void) {
+     psx_local_mouse_reset();
+     freeze_heartbeat_set_paused(1);
+     while (savestate_menu_is_open()) {
+-#ifndef PSX_NO_DEBUG_TOOLS
+-        /* The guest is paused here; keep loopback host controls and overlay
+-         * inspection alive just as the rewind pause loop does. */
++        /* The guest is paused: keep the opt-in debug endpoint answering, as
++         * host_pause_loop does. A no-op without it. */
+         debug_server_poll();
+-#endif
+         SDL_Event ev;
+         while (SDL_PollEvent(&ev)) {
+             (void)psx_local_mouse_event(ev);
+diff --git a/runtime/src/present_thread.c b/runtime/src/present_thread.c
+index 06ed53c..9c80bc9 100644
+--- a/runtime/src/present_thread.c
++++ b/runtime/src/present_thread.c
+@@ -86,6 +86,16 @@ static struct {
+ } P;
+ static int s_pt_inited = 0;
+ 
++static int s_time_order = 1;
++void pt_set_time_order(int on) { s_time_order = on != 0; }
++
++/* Mutex held. A native image is queued up to its hold time early: that alone
++ * must not discard an in-between that is still to be shown before it. */
++static int superseded(uint64_t at) {
++    if (!P.q_len) return 0;
++    return !s_time_order || P.at[P.queue[P.q_head]] <= at;
++}
++
+ static void *present_loop(void) {
+     int ok = P.cfg.ctx(P.cfg.user, 1);
+     mtx_lock(&P.mtx);
+@@ -111,7 +121,7 @@ static void *present_loop(void) {
+          * without an expiry is always presented. */
+         int skip = 0;
+         while (at && !P.stop) {
+-            if (P.q_len && expire) { skip = 1; break; }
++            if (expire && superseded(at)) { skip = 1; break; }
+             const uint64_t t = now_ns();
+             if (t >= at) break;
+             const uint64_t left = at - t;
+@@ -124,7 +134,7 @@ static void *present_loop(void) {
+             }
+             while (now_ns() < at) {}      /* final stretch: spin */
+             mtx_lock(&P.mtx);
+-            if (P.q_len && expire) skip = 1;
++            if (expire && superseded(at)) skip = 1;
+             break;
+         }
+         if (!skip && expire && now_ns() >= expire) skip = 1;
+@@ -246,7 +256,7 @@ int pt_optional_room(void) {
+         free_count += P.state[i] == S_FREE;
+         presenting |= P.state[i] == S_PRESENTING;
+     }
+-    const int room = free_count >= 2 && !presenting && P.q_len == 0;
++    const int room = free_count >= 2 && (s_time_order || (!presenting && P.q_len == 0));
+     if (!room) {
+         if (free_count < 2) ++s_room_no_free;
+         if (presenting) ++s_room_presenting;
 diff --git a/runtime/src/presentation_gpu.inc b/runtime/src/presentation_gpu.inc
-index 8ae587b..840c573 100644
+index 8ae587b..5fdfef9 100644
 --- a/runtime/src/presentation_gpu.inc
 +++ b/runtime/src/presentation_gpu.inc
-@@ -537,6 +537,27 @@ uint64_t psx_presentation_gpu_snapshot(void) {
+@@ -252,6 +252,11 @@ static int presentation_wide_display_rate(void) {
+     return presentation_native_display_rate() && atomic_load(&s_pgpu_wide_display_rate);
+ }
+ 
++static int presentation_slot(const GeometryTiming *timing, unsigned index, PsxPresentationSlot *slot) {
++    const int grid = refresh_grid_slot(timing, index, slot);
++    return grid >= 0 ? grid : psx_presentation_grid_slot(timing->midpoint_ns, timing->native_ns,
++                                                         timing->interval_ns, index, slot);
++}
+ static void presentation_display_arm(int w, int h, int linear, int force_4_3,
+                                      const int crop[4], uint32_t shutter,
+                                      int shutter_reveal, int shutter_total) {
+@@ -273,8 +278,7 @@ static void presentation_display_arm(int w, int h, int linear, int force_4_3,
+         }
+     }
+     if (!s_display_prepare || !s_pt_on || !rt_on_render_thread() ||
+-        !psx_presentation_grid_slot(timing.midpoint_ns, timing.native_ns,
+-                                    timing.interval_ns, 1, &s_display_sample.slot)) return;
++        !presentation_slot(&timing, 1, &s_display_sample.slot)) return;
+     s_display_sample.timing = timing;
+     s_display_sample.index = 1;
+     s_display_sample.version = 0;
+@@ -427,12 +431,12 @@ static uint64_t presentation_display_tick(void *user, uint64_t now) {
+         return 0;
+     }
+     seq_grab(s_pgpu_fbo, crop[0], crop[1], crop[2], crop[3], s_pgpu_scale, 1);
++    if (pt_current() >= 0) s_pts_content[pt_current()] = slot.target_ns;
+     gl_present_swap_at(slot.target_ns, slot.expires_ns);
+     atomic_fetch_add(&s_display_rate_submitted, 1);
+ 
+     s_display_sample.version = 0;
+-    if (psx_presentation_grid_slot(timing.midpoint_ns, timing.native_ns,
+-            timing.interval_ns, ++s_display_sample.index, &s_display_sample.slot))
++    if (presentation_slot(&timing, ++s_display_sample.index, &s_display_sample.slot))
+         return rt_now_ns();
+     presentation_display_cancel();
+     return 0;
+@@ -537,6 +541,27 @@ uint64_t psx_presentation_gpu_snapshot(void) {
      GL_RT_SYNC("presentation_snapshot");
      return pgpu_snapshot_pool(s_pgpu_versions,PGPU_VERSIONS);
  }
@@ -575,3 +1332,598 @@ index 8ae587b..840c573 100644
  void psx_presentation_gpu_acquire(void) {
  #if defined(PSX_HAVE_VULKAN)
      if (gr_backend() == GR_BACKEND_VULKAN) vk_ut_block();   /* PSX_X_VK_UNLOCKED_THREAD: title reset/activate */
+diff --git a/runtime/src/psx_cycles.c b/runtime/src/psx_cycles.c
+index 2f04135..a346314 100644
+--- a/runtime/src/psx_cycles.c
++++ b/runtime/src/psx_cycles.c
+@@ -837,7 +837,7 @@ void psx_idle_skip_set_store_tracker(int *gate, const uint32_t *addr, const uint
+     s_last_addr = addr ? addr : &s_no_store;
+     s_last_val = val ? val : &s_no_store;
+ }
+-enum { IDLE_EDGES_MAX = 8, IDLE_SITES_MAX = 16 };
++enum { IDLE_EDGES_MAX = 8, IDLE_POLL_EDGES_MAX = 24, IDLE_SITES_MAX = 16 };
+ /* Audited sites. The detector proves the loop's shape over the passes it
+  * sees; it cannot prove that no later counter-dependent exit exists (an exit
+  * at counter == 500 would be skipped over). Only sites a developer audited
+@@ -883,8 +883,9 @@ static int      s_idle_mem_progress = 0;
+  * GPUSTAT and Timer1 before it returns the RAM VBlank counter, which only the
+  * VBlank interrupt changes. The base detector refuses it for the stores and
+  * the MMIO reads. At an audited poll site the detector accepts, per pass:
+- *   - several block edges (the first edge seen is the anchor, as for the
+- *     store-counter shape);
++ *   - up to IDLE_POLL_EDGES_MAX block edges (the first edge seen is the
++ *     anchor, as for the store-counter shape): a wait on CdReadSync(1) goes
++ *     through three calls;
+  *   - up to IDLE_POLL_STORES_MAX guest stores, the same number every pass,
+  *     the last one a word to the same RAM/scratchpad address with the same
+  *     value (stack spills of invariant registers rewrite what is there);
+@@ -1079,7 +1080,7 @@ void psx_idle_note_check(CPUState *cpu, uint32_t check_pc) {
+      * is checked here; stores are counted over the whole iteration at the
+      * anchor. */
+     if ((ext || poll) && s_idle_pc != 0 && check_pc != s_idle_pc &&
+-        s_idle_edges < IDLE_EDGES_MAX && mmio_quiet) {
++        s_idle_edges < (poll ? IDLE_POLL_EDGES_MAX : IDLE_EDGES_MAX) && mmio_quiet) {
+         s_idle_edges++;
+         return;
+     }
+diff --git a/runtime/src/psx_rewind.c b/runtime/src/psx_rewind.c
+index c395c38..ebddfb4 100644
+--- a/runtime/src/psx_rewind.c
++++ b/runtime/src/psx_rewind.c
+@@ -18,6 +18,7 @@
+ #include "psx_scheduler.h"
+ #include "savestate.h"
+ 
++#include <stdatomic.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -158,6 +159,15 @@ int  psx_rewind_overlay_image(const uint32_t **pixels, int *w, int *h)
+     return 0;
+ }
+ float psx_rewind_slide(void) { return 0.f; }
++uint32_t psx_rewind_film_tick(void) { return PSX_REWIND_FILM_NONE; }
++void psx_rewind_film_push(uint32_t tick, const uint8_t *rgba, int w, int h) { (void)tick; (void)rgba; (void)w; (void)h; }
++int  psx_rewind_film_open(void) { return 0; }
++void psx_rewind_film_nav(int held, int left, int right, int play, int cancel, uint32_t now_ms)
++{
++    (void)held; (void)left; (void)right; (void)play; (void)cancel; (void)now_ms;
++}
++void psx_rewind_film_audio_push(const int16_t *stereo, int frames) { (void)stereo; (void)frames; }
++int  psx_rewind_film_audio_take(int16_t *stereo, int frames) { (void)stereo; (void)frames; return 0; }
+ 
+ #else /* PSX_HAS_RBENGINE_SNAP */
+ 
+@@ -204,6 +214,12 @@ static int s_left_was, s_right_was, s_acc_was, s_can_was;
+ static uint32_t s_rep_next;
+ static int s_rep_dir;
+ 
++static void film_clear(void);
++static void film_drop_after(uint32_t tick);
++static void film_open(uint32_t now_ms);
++static uint32_t s_film_count_seen(void);
++static int film_draw(void);
++
+ static uint32_t env_u32(const char *name, uint32_t def, uint32_t lo, uint32_t hi)
+ {
+     const char *e = getenv(name);
+@@ -475,6 +491,292 @@ static void list_push(uint32_t tick, const uint32_t *thumb, uint8_t *hd, size_t
+     s_panel_dirty = 1;
+ }
+ 
++/* ---- The film ---- */
++
++#define RW_FILM_CAP    1600u
++#define RW_FILM_BYTES  (96u * 1024u * 1024u)
++#define RW_FILM_RATE   44100u
++#define RW_FILM_TAP_MS 220u
++
++typedef struct RwFilm { uint32_t tick; uint16_t w, h; uint16_t *px; } RwFilm;
++static RwFilm s_film[RW_FILM_CAP];
++static uint32_t s_film_head, s_film_count;     /* oldest first from head */
++static size_t s_film_bytes;
++static atomic_flag s_film_lock = ATOMIC_FLAG_INIT;
++static int16_t *s_film_pcm;                    /* one ring of stereo frames */
++static uint64_t s_film_pcm_at;                 /* frames written */
++static uint32_t s_film_pcm_cap;
++
++enum { TAPE_PAUSED, TAPE_BACK, TAPE_FORWARD };
++static struct {
++    int on, held_was, holding, state, landing;
++    uint32_t t0, last, dir_t0;
++    double pos, speed;                         /* in frames; frames per frame */
++    double pcm;                                /* frames back from the newest sound */
++    uint32_t land;
++    int left_was, right_was, play_was, cancel_was;
++} s_tape;
++static uint32_t s_film_image[PSX_REWIND_FILM_MAX_W * PSX_REWIND_FILM_H];
++static int s_film_w;
++
++static void film_lock(void) { while (atomic_flag_test_and_set_explicit(&s_film_lock, memory_order_acquire)) {} }
++static void film_unlock(void) { atomic_flag_clear_explicit(&s_film_lock, memory_order_release); }
++static RwFilm *film_at(uint32_t i) { return &s_film[(s_film_head + i) % RW_FILM_CAP]; }
++
++/* Locked. */
++static void film_drop_oldest(void) {
++    RwFilm *f = film_at(0);
++    s_film_bytes -= (size_t)f->w * f->h * 2u;
++    free(f->px);
++    f->px = NULL;
++    s_film_head = (s_film_head + 1u) % RW_FILM_CAP;
++    s_film_count--;
++}
++static void film_drop_after(uint32_t tick) {
++    film_lock();
++    while (s_film_count && film_at(s_film_count - 1u)->tick > tick) {
++        RwFilm *f = film_at(--s_film_count);
++        s_film_bytes -= (size_t)f->w * f->h * 2u;
++        free(f->px);
++        f->px = NULL;
++    }
++    film_unlock();
++}
++static void film_clear(void) {
++    film_lock();
++    while (s_film_count) film_drop_oldest();
++    s_film_pcm_at = 0;
++    film_unlock();
++    memset(&s_tape, 0, sizeof s_tape);
++}
++
++uint32_t psx_rewind_film_tick(void) {
++    if (!psx_rewind_enabled() || s_open || s_load_pending || s_title_blocked ||
++        psx_netplay_active() || (s_frame & 1u)) return PSX_REWIND_FILM_NONE;
++    return s_frame;
++}
++
++void psx_rewind_film_push(uint32_t tick, const uint8_t *rgba, int w, int h) {
++    if (!rgba || w < 16 || h < 16 || w > PSX_REWIND_FILM_MAX_W || h > PSX_REWIND_FILM_H) return;
++    uint16_t *px = (uint16_t *)malloc((size_t)w * (size_t)h * 2u);
++    if (!px) return;
++    for (int y = 0; y < h; ++y) {
++        const uint8_t *s = rgba + (size_t)(h - 1 - y) * (size_t)w * 4u;
++        uint16_t *d = px + (size_t)y * (size_t)w;
++        for (int x = 0; x < w; ++x, s += 4)
++            d[x] = (uint16_t)((s[0] >> 3) << 11 | (s[1] >> 2) << 5 | s[2] >> 3);
++    }
++    film_lock();
++    /* A late image of a time that was wound back is no longer part of it. */
++    if (s_open || s_load_pending || (s_film_count && film_at(s_film_count - 1u)->tick >= tick)) {
++        film_unlock();
++        free(px);
++        return;
++    }
++    while (s_film_count && (s_film_count == RW_FILM_CAP || s_film_bytes + (size_t)w * h * 2u > RW_FILM_BYTES ||
++                            (s_count && film_at(0)->tick + 2u < s_ticks[0]))) film_drop_oldest();
++    RwFilm *f = film_at(s_film_count++);
++    f->tick = tick; f->w = (uint16_t)w; f->h = (uint16_t)h; f->px = px;
++    s_film_bytes += (size_t)w * h * 2u;
++    film_unlock();
++}
++
++void psx_rewind_film_audio_push(const int16_t *stereo, int frames) {
++    if (!psx_rewind_enabled() || s_open || !stereo || frames <= 0) return;
++    if (!s_film_pcm) {
++        s_film_pcm_cap = (uint32_t)((uint64_t)s_depth * s_interval * RW_FILM_RATE / 60u) + RW_FILM_RATE;
++        s_film_pcm = (int16_t *)malloc((size_t)s_film_pcm_cap * 4u);
++        if (!s_film_pcm) { s_film_pcm_cap = 0; return; }
++    }
++    if (!s_film_pcm_cap) return;
++    for (int i = 0; i < frames; ++i, ++s_film_pcm_at)
++        memcpy(s_film_pcm + (size_t)(s_film_pcm_at % s_film_pcm_cap) * 2u, stereo + (size_t)i * 2u, 4u);
++}
++
++int psx_rewind_film_audio_take(int16_t *stereo, int frames) {
++    const double step = !s_tape.on || s_tape.state == TAPE_PAUSED ? 0.0
++                      : s_tape.state == TAPE_BACK ? s_tape.speed : -s_tape.speed;
++    const uint64_t have = s_film_pcm_at < s_film_pcm_cap ? s_film_pcm_at : s_film_pcm_cap;
++    for (int i = 0; i < frames; ++i) {
++        stereo[i * 2] = stereo[i * 2 + 1] = 0;
++        if (step == 0.0) continue;
++        s_tape.pcm += step;
++        if (s_tape.pcm < 1.0) s_tape.pcm = 1.0;
++        if (!have || s_tape.pcm > (double)have) continue;
++        const uint64_t at = s_film_pcm_at - (uint64_t)s_tape.pcm;
++        const int16_t *s = s_film_pcm + (size_t)(at % s_film_pcm_cap) * 2u;
++        stereo[i * 2] = (int16_t)(s[0] * 5 / 8);       /* a tape heard while it winds is not loud */
++        stereo[i * 2 + 1] = (int16_t)(s[1] * 5 / 8);
++    }
++    return frames;
++}
++
++int psx_rewind_film_open(void) { return s_tape.on && (s_open || s_load_pending); }
++
++static uint32_t film_newest(void) { return s_film_count ? film_at(s_film_count - 1u)->tick : 0u; }
++
++/* Where the game can go on: the snapshot nearest to a picture. */
++static int film_landing(double pos) {
++    int best = -1;
++    double least = 1e30;
++    for (uint32_t i = 0; i < s_count; ++i) {
++        const double far = pos > s_ticks[i] ? pos - s_ticks[i] : s_ticks[i] - pos;
++        if (s_ticks[i] <= film_newest() + 1u && far < least) { least = far; best = (int)i; }
++    }
++    return best;
++}
++
++static void film_open(uint32_t now_ms) {
++    memset(&s_tape, 0, sizeof s_tape);
++    s_tape.on = 1;
++    s_tape.holding = s_tape.held_was = 1;
++    s_tape.state = TAPE_BACK;
++    s_tape.t0 = s_tape.last = s_tape.dir_t0 = now_ms;
++    s_tape.pos = film_newest();
++    s_tape.left_was = s_tape.right_was = s_tape.play_was = s_tape.cancel_was = 1;
++}
++
++static void film_release(void) {
++    const int i = film_landing(s_tape.pos);
++    if (i < 0 || s_tape.pos >= film_newest()) { psx_rewind_cancel(); return; }
++    s_tape.land = s_ticks[i];
++    s_tape.landing = 1;
++}
++
++static void film_wind(int state, uint32_t now_ms) {
++    if (s_tape.state != state) s_tape.dir_t0 = now_ms;
++    s_tape.state = state;
++}
++
++void psx_rewind_film_nav(int held, int left, int right, int play, int cancel, uint32_t now_ms) {
++    if (!psx_rewind_film_open() || !s_open) return;
++    if (!s_tape.last) s_tape.t0 = s_tape.last = s_tape.dir_t0 = now_ms ? now_ms : 1u;
++    const uint32_t passed = now_ms - s_tape.last > 100u ? 100u : now_ms - s_tape.last;
++    s_tape.last = now_ms;
++    const int play_edge = play && !s_tape.play_was, cancel_edge = cancel && !s_tape.cancel_was;
++    const int held_edge = held && !s_tape.held_was;
++    s_tape.play_was = play; s_tape.cancel_was = cancel; s_tape.held_was = held;
++    if (!left) s_tape.left_was = 0;
++    if (!right) s_tape.right_was = 0;
++    if (s_tape.landing) {
++        /* The last few pictures up to the point the game resumes from. */
++        const double way = (double)s_tape.land - s_tape.pos, most = passed * 0.12;
++        s_tape.speed = 1.0;
++        if (way <= most && way >= -most) {
++            s_tape.pos = s_tape.land;
++            s_sel = film_landing(s_tape.pos);
++            (void)psx_rewind_accept();
++            return;
++        }
++        s_tape.state = way < 0 ? TAPE_BACK : TAPE_FORWARD;
++        s_tape.pos += way < 0 ? -most : most;
++        return;
++    }
++    if (cancel_edge) { psx_rewind_cancel(); return; }
++    if (s_tape.holding) {
++        if (!held) {
++            s_tape.holding = 0;
++            if (now_ms - s_tape.t0 >= RW_FILM_TAP_MS) { film_release(); return; }
++            film_wind(TAPE_PAUSED, now_ms);
++        }
++    } else if (held_edge) {
++        s_tape.holding = 1;
++        s_tape.t0 = now_ms - RW_FILM_TAP_MS;
++        film_wind(TAPE_BACK, now_ms);
++    } else if (play_edge) {
++        film_release();
++        return;
++    } else {
++        film_wind(left && !s_tape.left_was ? TAPE_BACK : right && !s_tape.right_was ? TAPE_FORWARD : TAPE_PAUSED, now_ms);
++    }
++    if (s_tape.state == TAPE_PAUSED) return;
++    /* Normal speed first, then faster the longer it winds. */
++    const double t = (now_ms - s_tape.dir_t0) / 1000.0;
++    s_tape.speed = t < 0.8 ? 1.0 : t < 3.8 ? 1.0 + (t - 0.8) : 4.0;
++    s_tape.pos += (s_tape.state == TAPE_BACK ? -1.0 : 1.0) * s_tape.speed * passed * 0.06;
++    const double oldest = s_count ? s_ticks[0] : film_at(0)->tick;
++    if (s_tape.pos < oldest) { s_tape.pos = oldest; s_tape.speed = 0.0; }
++    if (s_tape.pos > film_newest()) { s_tape.pos = film_newest(); s_tape.speed = 0.0; }
++}
++
++static void draw_text(uint32_t *dst, int dw, int x, int y, const char *s, uint32_t col);
++static int s_text_rows = RW_PANEL_H;   /* of the image text is drawn on */
++
++static void film_text(int x, int y, const char *s) {
++    draw_text(s_film_image, s_film_w, x + 1, y + 1, s, 0xFF101010u);
++    draw_text(s_film_image, s_film_w, x, y, s, 0xFFF4F4F4u);
++}
++/* A tape counter's arrows: back, forward, or two bars. */
++static void film_symbol(int x, int y, int state) {
++    for (int part = 0; part < 2; ++part)
++        for (int j = 0; j < 9; ++j)
++            for (int i = 0; i < 8; ++i) {
++                const int reach = 4 - (j > 4 ? j - 4 : 4 - j);
++                const int on = state == TAPE_PAUSED ? (i >= 2 && i < 5) : state == TAPE_BACK ? i >= 7 - reach * 2 : i <= reach * 2;
++                if (!on) continue;
++                const int px = x + part * 8 + i, py = y + j;
++                s_film_image[(py + 1) * s_film_w + px + 1] = 0xFF101010u;
++                s_film_image[py * s_film_w + px] = 0xFFF4F4F4u;
++            }
++}
++
++/* The picture at the tape's position, as a worn tape shows it. */
++static int film_draw(void) {
++    static uint32_t noise = 2463534242u;
++    film_lock();
++    if (!s_film_count) { film_unlock(); return 0; }
++    uint32_t lo = 0, hi = s_film_count - 1u;
++    while (lo < hi) {
++        const uint32_t mid = (lo + hi + 1u) / 2u;
++        if ((double)film_at(mid)->tick <= s_tape.pos + 0.5) lo = mid; else hi = mid - 1u;
++    }
++    const RwFilm *f = film_at(lo);
++    const int w = f->w, h = f->h, moving = s_tape.state != TAPE_PAUSED && s_tape.speed > 0.0;
++    s_film_w = w;
++    memset(s_film_image, 0, sizeof s_film_image);
++    const int band = moving ? (int)(s_tape.last / 9u % (uint32_t)(h + 60)) - 30 : -1000;
++    for (int y = 0; y < h; ++y) {
++        const uint16_t *s = f->px + (size_t)y * (size_t)w;
++        uint32_t *d = s_film_image + (size_t)y * (size_t)w;
++        const int in = y - band, tear = moving && in >= 0 && in < 14;
++        noise ^= noise << 13; noise ^= noise >> 17; noise ^= noise << 5;
++        const int shift = tear ? (int)(noise % 9u) - 4 + (7 - (in > 7 ? 14 - in : in)) / 2 : 0;
++        for (int x = 0; x < w; ++x) {
++            const int from = x + shift < 0 ? 0 : x + shift >= w ? w - 1 : x + shift;
++            const uint32_t p = s[from];
++            uint32_t r = (p >> 11) * 255u / 31u, g = (p >> 5 & 63u) * 255u / 63u, b = (p & 31u) * 255u / 31u;
++            if (y & 1) { r = r * 7u / 8u; g = g * 7u / 8u; b = b * 7u / 8u; }
++            if (tear) {
++                noise ^= noise << 13; noise ^= noise >> 17; noise ^= noise << 5;
++                if ((noise & 63u) < 5u) r = g = b = 190u + (noise >> 8 & 63u);
++            }
++            d[x] = 0xFF000000u | r << 16 | g << 8 | b;
++        }
++    }
++    const double newest = film_newest();
++    film_unlock();
++    char text[48];
++    const double ago = (newest - s_tape.pos) / 60.0;
++    s_text_rows = h;
++    film_symbol(w / 2 - 60, 12, s_tape.state);
++    snprintf(text, sizeof text, "-%.1f S", ago < 0 ? 0.0 : ago);
++    film_text(w / 2 - 36, 13, text);
++    if (!s_tape.holding && !s_tape.landing) {
++        static const char hint[] = "LEFT RIGHT: WIND   X: PLAY   O: BACK";
++        film_text(w / 2 - (int)(sizeof hint - 1u) * 4, h - 18, hint);
++    }
++    s_text_rows = RW_PANEL_H;
++    return 1;
++}
++
++static uint32_t s_film_count_seen(void)
++{
++    film_lock();
++    const uint32_t n = s_film_count;
++    film_unlock();
++    return n;
++}
++
+ void psx_rewind_configure(uint32_t bios_checksum, uint32_t entry_pc)
+ {
+     if (!rewind_wanted())
+@@ -506,6 +808,7 @@ void psx_rewind_configure(uint32_t bios_checksum, uint32_t entry_pc)
+ void psx_rewind_shutdown(void)
+ {
+     list_clear();
++    film_clear();
+     if (s_ring)
+         rbe_snap_ring_destroy(s_ring);
+     free(s_thumbs);
+@@ -528,6 +831,7 @@ uint32_t psx_rewind_discard_history(void)
+     if (!s_configured || !s_ring) return 0;
+     rbe_snap_ring_clear(s_ring);
+     list_clear();
++    film_clear();
+     s_sel = 0;
+     s_load_pending = 0;
+     s_last_capture_frame = 0xffffffffu;
+@@ -552,7 +856,7 @@ uint32_t psx_rewind_snap_count(void)
+ 
+ int psx_rewind_needs_present(void)
+ {
+-    return s_open || s_slide > 0.01f || s_anim_dir != 0;
++    return s_open || psx_rewind_film_open() || s_slide > 0.01f || s_anim_dir != 0;
+ }
+ 
+ void psx_rewind_note_frame(void)
+@@ -608,6 +912,7 @@ static int do_capture(CPUState *cpu, uint32_t resume_pc)
+     return 1;
+ }
+ 
++static int s_film_loading;             /* the point being loaded was picked on the film */
+ static int do_load(CPUState *cpu, uint32_t tick)
+ {
+     size_t size = 0;
+@@ -648,6 +953,9 @@ static int do_load(CPUState *cpu, uint32_t tick)
+     if (!loaded) return 0;
+     rbe_snap_ring_drop_after(s_ring, tick);
+     list_drop_after(tick);
++    film_drop_after(tick);
++    const int from_film = s_film_loading;
++    s_film_loading = 0;
+     s_frame = tick;
+     s_last_capture_frame = tick;
+     psx_cycles_resync_after_restore(cpu);
+@@ -663,7 +971,7 @@ static int do_load(CPUState *cpu, uint32_t tick)
+             break;
+         }
+     }
+-    host_osd_push("Rewind loaded", 1200);
++    if (!from_film) host_osd_push("Rewind loaded", 1200);
+     psx_scheduler_resume_at(cpu->pc);
+     return 1; /* not reached on success */
+ }
+@@ -682,10 +990,13 @@ void psx_rewind_poll(CPUState *cpu, uint32_t resume_pc)
+         const uint32_t pc = rewind_resolve_resume_pc(cpu, resume_pc);
+         if (!psx_irq_resume_context_snapshot_safe_at(pc)) return;
+         uint32_t tick = s_load_tick;
++        s_film_loading = s_tape.on;
+         s_load_pending = 0;
+         s_open = 0;
+-        s_anim_dir = -1;
++        s_anim_dir = s_film_loading ? 0 : -1;
++        s_tape.on = 0;
+         (void)do_load(cpu, tick);
++        s_film_loading = 0;
+         return;
+     }
+     if (s_capture_due && !s_open && !psx_netplay_active() && !s_title_blocked)
+@@ -724,6 +1035,12 @@ int psx_rewind_toggle(void)
+     if (s_count)
+         s_sel = (int)s_count - 1;
+     s_panel_dirty = 1;
++    if (s_count && s_film_count_seen()) {
++        s_anim_dir = 0;
++        s_slide = 0.f;
++        film_open(0u);
++        return 1;
++    }
+     host_osd_push(s_count ? "Rewind" : "Rewind (no snaps yet)", 1200);
+     return 1;
+ }
+@@ -744,6 +1061,10 @@ int psx_rewind_cancel(void)
+     if (!s_open)
+         return 0;
+     s_open = 0;
++    if (s_tape.on) {
++        s_tape.on = 0;
++        return 1;
++    }
+     s_anim_dir = -1;
+     s_anim_t0 = 0u;
+     return 1;
+@@ -756,6 +1077,8 @@ int psx_rewind_accept(void)
+     s_load_tick = s_ticks[s_sel];
+     s_load_pending = 1;
+     s_open = 0;
++    if (s_tape.on)
++        return 1;                       /* the picture stays up until the game stands there */
+     s_anim_dir = -1;
+     s_anim_t0 = 0u;
+     return 1;
+@@ -968,7 +1291,7 @@ static void draw_char(uint32_t *dst, int dw, int x0, int y0, char c, uint32_t co
+     for (y = 0; y < 8; y++) {
+         uint8_t row = g[y];
+         int dy = y0 + y;
+-        if (dy < 0 || dy >= RW_PANEL_H)
++        if (dy < 0 || dy >= s_text_rows)
+             continue;
+         for (x = 0; x < 8; x++) {
+             int dx;
+@@ -1060,6 +1383,12 @@ static void rasterize_panel(void)
+ 
+ int psx_rewind_overlay_image(const uint32_t **pixels, int *w, int *h)
+ {
++    if (psx_rewind_film_open() && film_draw()) {
++        if (pixels) *pixels = s_film_image;
++        if (w) *w = s_film_w;
++        if (h) *h = PSX_REWIND_FILM_H;
++        return 1;
++    }
+     if (!psx_rewind_needs_present() || s_slide <= 0.01f) {
+         if (pixels) *pixels = NULL;
+         if (w) *w = 0;
+diff --git a/runtime/src/turbo_loads_gate.c b/runtime/src/turbo_loads_gate.c
+index e9f26cf..a958889 100644
+--- a/runtime/src/turbo_loads_gate.c
++++ b/runtime/src/turbo_loads_gate.c
+@@ -15,6 +15,13 @@ int turbo_loads_engaged(void)
+     return s_engaged;
+ }
+ 
++static int s_reads = TURBO_LOADS_WINDOW_READS;
++
++void turbo_loads_gate_set_reads(int reads)
++{
++    s_reads = reads < 1 || reads > TURBO_LOADS_WINDOW ? TURBO_LOADS_WINDOW_READS : reads;
++}
++
+ void turbo_loads_gate_reset(TurboLoadsGate *g)
+ {
+     g->history = 0;
+@@ -33,7 +40,7 @@ int turbo_loads_gate_step(TurboLoadsGate *g, int data_read, int load_hold, int r
+ {
+     g->history = ((g->history << 1) | (data_read ? 1u : 0u)) & WINDOW_MASK;
+     if (!g->engaged) {
+-        if (turbo_loads_gate_window_reads(g) < TURBO_LOADS_WINDOW_READS)
++        if (turbo_loads_gate_window_reads(g) < s_reads)
+             return 0;
+         g->engaged = 1;
+     }
+diff --git a/runtime/tests/test_idle_skip_poll.c b/runtime/tests/test_idle_skip_poll.c
+index 1b2a2a1..f3dc523 100644
+--- a/runtime/tests/test_idle_skip_poll.c
++++ b/runtime/tests/test_idle_skip_poll.c
+@@ -78,7 +78,8 @@ void dirty_ram_irq_ambient_resync_after_restore(void) {}
+ 
+ enum {
+     UNLISTED = 1, SIDE_EFFECT = 2, VALUE_CHANGES = 4, EXTRA_STORE = 8,
+-    EXTRA_READ = 16, REG_CHANGES = 32, NO_PURE_COUNTER = 64
++    EXTRA_READ = 16, REG_CHANGES = 32, NO_PURE_COUNTER = 64,
++    LONG_PASS = 128, TOO_LONG = 256
+ };
+ 
+ static void guest_store(uint32_t addr, uint32_t val) {
+@@ -136,6 +137,9 @@ static uint64_t run(int quirks, int passes) {
+         psx_advance_cycles(23);
+         psx_idle_note_check(&cpu, VSYNC_QUERY);
+         psx_advance_cycles(11);
++        /* A wait on CdReadSync(1) goes through three calls. */
++        for (int e = (quirks & TOO_LONG) ? 24 : (quirks & LONG_PASS) ? 14 : 0; e > 0; --e)
++            psx_idle_note_check(&cpu, 0x80090000u + 16u * (uint32_t)e);
+         psx_idle_note_check(&cpu, RETURN_PC);
+         if (quirks & REG_CHANGES) cpu.gpr[8] += 1u;   /* t0: time-derived, kept */
+         psx_advance_cycles(9);
+@@ -165,6 +169,8 @@ int main(void) {
+     check(psx_idle_skip_watches(ANCHOR), "an audited site is watched");
+     check(psx_idle_skip_watches(RETURN_PC), "an inner edge is watched while anchored");
+ 
++    check(run(LONG_PASS, 64) >= 1, "a pass of 17 other edges: skips");
++    check(run(TOO_LONG, 64) == 0, "a pass of 27 other edges: no skip");
+     check(run(UNLISTED, 64) == 0, "the same loop at an unlisted site: no skip");
+     check(!psx_idle_skip_watches(0x80099990u), "an edge outside any audited loop is not watched");
+     check(psx_idle_skip_watches(0x80012340u), "the listed site of that run is watched");
+diff --git a/runtime/tests/test_present_thread.c b/runtime/tests/test_present_thread.c
+index 0c80b2a..5208641 100644
+--- a/runtime/tests/test_present_thread.c
++++ b/runtime/tests/test_present_thread.c
+@@ -171,6 +171,19 @@ static void run_timed(void) {
+     pt_drain();
+     check(atomic_load(&n_presented) == 4 && presented[2] == 5 && presented[3] == 6,
+           "timed: held native image presented, not superseded");
++    /* An in-between due before a queued native image is still shown first. */
++    pt_drain();
++    const int before = atomic_load(&n_presented);
++    at = mono_ns() + 20000000;
++    d = NULL;
++    atomic_store(&slot_busy[pt_current()], 1);
++    (void)pt_submit_at((void *)(uintptr_t)6, &d, NULL, at, at + 15000000);
++    d = NULL;
++    atomic_store(&slot_busy[pt_current()], 1);
++    (void)pt_submit_at((void *)(uintptr_t)7, &d, NULL, at + 5000000, 0);
++    pt_drain();
++    check(atomic_load(&n_presented) == before + 2 && presented[before] == 6 && presented[before + 1] == 7,
++          "timed: a later native image does not discard an earlier in-between");
+     check(atomic_load(&last_present_ns) >= at, "timed: held native image waited for its time");
+     PtStats st;
+     pt_get_stats(&st);
+diff --git a/runtime/tests/test_turbo_loads_gate.c b/runtime/tests/test_turbo_loads_gate.c
+index 9ef1883..d7e55e1 100644
+--- a/runtime/tests/test_turbo_loads_gate.c
++++ b/runtime/tests/test_turbo_loads_gate.c
+@@ -84,6 +84,16 @@ int main(void) {
+         CHECK(!on && turbo_loads_gate_window_reads(&g) == 0, "released, window cleared");
+         on = turbo_loads_gate_step(&g, 1, 0, 6);
+         CHECK(!on, "one read after release does not re-engage");
++        /* A title that never reads data in play may engage sooner. */
++        turbo_loads_gate_set_reads(3);
++        on = turbo_loads_gate_step(&g, 1, 0, 6);
++        CHECK(!on, "two reads do not engage at three");
++        on = turbo_loads_gate_step(&g, 1, 0, 6);
++        CHECK(on, "the third read engages at three");
++        turbo_loads_gate_set_reads(0);
++        turbo_loads_gate_reset(&g);
++        for (int i = 0; i < 39; ++i) on = turbo_loads_gate_step(&g, 1, 0, 6);
++        CHECK(!on, "0 restores the default");
+     }
+     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
+     puts("PASS: fast loading gate");
