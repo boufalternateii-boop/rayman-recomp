@@ -14,7 +14,8 @@ Builds a native Windows version of the PlayStation game **Rayman (USA, SLUS-0000
 - **Smooth motion**: extra images between the game's own 60 per second, for displays faster than 60 Hz. Game speed and physics do not change. Needs OpenGL.
 - **Launcher and in-game menu**: press F10, or Select + left stick click, to change both while playing.
 - **Rewind**: hold F8, or Select + right stick click, and the level runs backwards like a tape; let go to play on from there. Switch it on in Settings.
-- **Fast loading**: levels load as fast as your PC can.
+- **Fast loading**: a disc drive eight times as fast as the original. Music and videos keep their speed.
+- **Settings in RecompLauncher**: screen, widescreen, smooth motion, volume, loading, Rewind and keyboard.
 - **The game's own look**: the logo and lettering of the menus are made from your disc when the game is built. None of it is in this repository.
 - Nearest-neighbour scaling, memory cards, controllers and quick saves.
 

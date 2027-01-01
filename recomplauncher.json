@@ -8,24 +8,401 @@
       "id": "game",
       "label": "Your Rayman (USA) PlayStation disc, SLUS-00005: pick the .cue file, with its .bin beside it.",
       "role": "game",
-      "formats": [{ "type": "file", "extensions": ["cue"] }],
-      "check": { "iso9660": "SLUS-000.05" }
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "cue"
+          ]
+        }
+      ],
+      "check": {
+        "iso9660": "SLUS-000.05"
+      }
     }
   ],
   "prepare": {
-    "program": ["RaymanRecomp.exe"],
-    "args": ["--prepare", "--game={input:game}"],
+    "program": [
+      "RaymanRecomp.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}"
+    ],
     "label": "The game, built from your disc",
-    "done": ["{data}/game/Rayman.exe", "{data}/game/build-version.txt"],
+    "done": [
+      "{data}/game/Rayman.exe",
+      "{data}/game/build-version.txt"
+    ],
     "keeps_copy": true
   },
   "start": {
-    "program": ["RaymanRecomp.exe"],
-    "args": ["--play", "--game={input:game}"],
+    "program": [
+      "RaymanRecomp.exe"
+    ],
+    "args": [
+      "--play",
+      "--game={input:game}"
+    ],
     "opens": "game"
   },
-  "saves": ["{data}/game/saves/*.mcd", "{data}/game/saves/openbios"],
-  "folders": { "game": [{ "path": "{data}/game" }] },
-  "exit_codes": { "20": "The game has not been built yet. Set it up again from its page." },
-  "system": { "windows": { "version": "10", "graphics": { "opengl": "3.3" } } }
+  "saves": [
+    "{data}/game/saves/*.mcd",
+    "{data}/game/saves/openbios"
+  ],
+  "folders": {
+    "game": [
+      {
+        "path": "{data}/game"
+      }
+    ]
+  },
+  "exit_codes": {
+    "20": "The game has not been built yet. Set it up again from its page."
+  },
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "opengl": "3.3"
+      }
+    }
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "toml",
+      "file": [
+        {
+          "path": "{data}/game/settings.toml"
+        }
+      ]
+    },
+    {
+      "id": "options",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/game/options.ini"
+        }
+      ]
+    },
+    {
+      "id": "keys",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/game/keybinds.ini"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Screen",
+      "group": "Picture",
+      "choices": [
+        {
+          "label": "Window",
+          "set": {
+            "video/fullscreen": "0"
+          }
+        },
+        {
+          "label": "Full screen",
+          "set": {
+            "video/fullscreen": "1"
+          }
+        },
+        {
+          "label": "Exclusive full screen",
+          "set": {
+            "video/fullscreen": "2"
+          }
+        }
+      ],
+      "defaults": {
+        "video/fullscreen": "0"
+      }
+    },
+    {
+      "id": "widescreen",
+      "label": "Widescreen",
+      "group": "Picture",
+      "in": "options",
+      "help": "How much of each level you see. Nothing is stretched.",
+      "choices": [
+        {
+          "label": "Fit to screen",
+          "set": {
+            "game/widescreen": "adaptive"
+          }
+        },
+        {
+          "label": "16:9",
+          "set": {
+            "game/widescreen": "16:9"
+          }
+        },
+        {
+          "label": "21:9",
+          "set": {
+            "game/widescreen": "21:9"
+          }
+        },
+        {
+          "label": "4:3 (original)",
+          "set": {
+            "game/widescreen": "4:3"
+          }
+        }
+      ],
+      "defaults": {
+        "game/widescreen": "adaptive"
+      }
+    },
+    {
+      "id": "smooth_motion",
+      "label": "Smooth motion",
+      "group": "Picture",
+      "in": "options",
+      "help": "Extra images between the game's own 60 a second.",
+      "choices": [
+        {
+          "label": "As fast as the screen",
+          "set": {
+            "game/smooth_motion": "display"
+          }
+        },
+        {
+          "label": "120",
+          "set": {
+            "game/smooth_motion": "120"
+          }
+        },
+        {
+          "label": "144",
+          "set": {
+            "game/smooth_motion": "144"
+          }
+        },
+        {
+          "label": "165",
+          "set": {
+            "game/smooth_motion": "165"
+          }
+        },
+        {
+          "label": "240",
+          "set": {
+            "game/smooth_motion": "240"
+          }
+        },
+        {
+          "label": "Off (original 60)",
+          "set": {
+            "game/smooth_motion": "off"
+          }
+        }
+      ],
+      "defaults": {
+        "game/smooth_motion": "display"
+      }
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "group": "Sound",
+      "slider": {
+        "key": "audio/volume",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "audio/volume": "100"
+      }
+    },
+    {
+      "id": "disc_speed",
+      "label": "Loading",
+      "group": "Game",
+      "in": "options",
+      "help": "A faster disc drive. Music and videos keep their speed.",
+      "choices": [
+        {
+          "label": "Fast disc",
+          "set": {
+            "game/disc_speed": "fast"
+          }
+        },
+        {
+          "label": "Original disc speed",
+          "set": {
+            "game/disc_speed": "original"
+          }
+        }
+      ],
+      "defaults": {
+        "game/disc_speed": "fast"
+      }
+    },
+    {
+      "id": "rewind",
+      "label": "Rewind",
+      "group": "Game",
+      "help": "Hold F8, or Select + right stick click, and the level runs backwards like a tape. Uses a few hundred MB of memory.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "video/rewind": "false"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "video/rewind": "true"
+          }
+        }
+      ],
+      "defaults": {
+        "video/rewind": "false"
+      }
+    },
+    {
+      "id": "rewind_depth",
+      "label": "How far back",
+      "group": "Game",
+      "when": {
+        "video/rewind": "true"
+      },
+      "choices": [
+        {
+          "label": "12 seconds",
+          "set": {
+            "video/rewind_depth": "50"
+          }
+        },
+        {
+          "label": "25 seconds",
+          "set": {
+            "video/rewind_depth": "100"
+          }
+        },
+        {
+          "label": "50 seconds",
+          "set": {
+            "video/rewind_depth": "200"
+          }
+        }
+      ],
+      "defaults": {
+        "video/rewind_depth": "50"
+      }
+    },
+    {
+      "id": "start",
+      "label": "When the game starts",
+      "group": "Game",
+      "in": "args",
+      "choices": [
+        {
+          "label": "Straight into the game",
+          "args": []
+        },
+        {
+          "label": "Rayman's own menu first",
+          "args": [
+            "--menu"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "keyboard",
+      "label": "Keyboard",
+      "group": "Controls",
+      "in": "keys",
+      "bindings": {
+        "separator": ", ",
+        "max": 2,
+        "names": {},
+        "actions": [
+          {
+            "label": "Up",
+            "key": "player1/up"
+          },
+          {
+            "label": "Down",
+            "key": "player1/down"
+          },
+          {
+            "label": "Left",
+            "key": "player1/left"
+          },
+          {
+            "label": "Right",
+            "key": "player1/right"
+          },
+          {
+            "label": "Jump (Cross)",
+            "key": "player1/cross"
+          },
+          {
+            "label": "Punch (Square)",
+            "key": "player1/square"
+          },
+          {
+            "label": "Circle",
+            "key": "player1/circle"
+          },
+          {
+            "label": "Triangle",
+            "key": "player1/triangle"
+          },
+          {
+            "label": "L1",
+            "key": "player1/l1"
+          },
+          {
+            "label": "R1",
+            "key": "player1/r1"
+          },
+          {
+            "label": "L2",
+            "key": "player1/l2"
+          },
+          {
+            "label": "R2",
+            "key": "player1/r2"
+          },
+          {
+            "label": "Start",
+            "key": "player1/start"
+          },
+          {
+            "label": "Select",
+            "key": "player1/select"
+          }
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "id": "Picture"
+    },
+    {
+      "id": "Sound"
+    },
+    {
+      "id": "Game"
+    },
+    {
+      "id": "Controls"
+    }
+  ]
 }

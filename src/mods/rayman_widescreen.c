@@ -11,7 +11,7 @@
  * and object activation are untouched (objects already wake 124 px beyond the
  * right edge and 284 px beyond the left one). */
 #include "rayman_view.h"
-#include "turbo_loads_gate.h"
+#include "cdrom.h"
 
 #include "cpu_state.h"
 #include "gpu.h"
@@ -817,21 +817,31 @@ static int set_aspect(const char *aspect) {
     return strcmp(aspect, "adaptive") || psx_mod_set_adaptive_display_aspect(21u, 9u);
 }
 
+/* A faster drive: each sector of data takes a fraction of its time and a seek
+ * none, at the pace the game takes them. CD audio and videos keep theirs. */
+static int s_disc = 1;
+static int set_disc(const char *value) {
+    s_disc = strcmp(value, "original") ? (int)RM_FAST_DISC : 1;
+    cdrom_set_speed(s_disc);
+    return 1;
+}
+
 static int on_option(const char *option, const char *value) {
     const int done = !strcmp(option, "aspect") ? set_aspect(value)
-                   : !strcmp(option, "frame-rate") ? rv_interp_set_rate(value) : 0;
+                   : !strcmp(option, "frame-rate") ? rv_interp_set_rate(value)
+                   : !strcmp(option, "disc-speed") ? set_disc(value) : 0;
     if (done) rv_menu_note(option, value);
     return done;
 }
 
 static void view_activate(void) {
-    char aspect[16], rate[16];
+    char aspect[16], rate[16], disc[16];
     base_activate();
     if (!s_active) return;
-    /* Loads run as fast as the PC can; the game sees the same frames, disc and
-     * interrupts. It never reads data while the player has control. */
-    (void)psx_mod_set_load_acceleration(0u, 0u);
-    turbo_loads_gate_set_reads(3);
+    if (!psx_mod_option_value(PKG, FEATURE, "disc-speed", disc, sizeof disc)) strcpy(disc, "fast");
+    s_disc = strcmp(disc, "original") ? (int)RM_FAST_DISC : 1;
+    (void)psx_mod_set_disc_speed((uint32_t)s_disc, 32u);
+    rv_menu_note("disc-speed", disc);
     for (size_t i = 0; i < sizeof k_hooks / sizeof k_hooks[0]; ++i)
         (void)psx_mod_register_function_entry_plugin(PLUGIN, k_hooks[i].address, k_hooks[i].callback);
     (void)psx_mod_register_instruction_plugin(PLUGIN, 0x8013A520u, 0x2C420281u, on_cull);
@@ -846,6 +856,7 @@ static void view_activate(void) {
 }
 
 static void view_restore(void) {
+    cdrom_set_speed(s_disc);     /* a saved state brings back the speed it was made with */
     s_camera_moved = 0;
     rv_interp_restore();
     s_fond_dirty = 1;

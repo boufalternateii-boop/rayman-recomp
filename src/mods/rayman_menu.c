@@ -19,21 +19,27 @@ static const char *const k_aspects[] = { "Fit to screen", "16:9", "21:9", "4:3 o
 static const char *const k_aspect_values[] = { "adaptive", "16:9", "21:9", "4:3" };
 static const char *const k_rates[] = { "Off", "120", "144", "165", "240", "Display rate" };
 static const char *const k_rate_values[] = { "off", "120", "144", "165", "240", "display" };
+static const char *const k_discs[] = { "Original", "Fast" };
+static const char *const k_disc_values[] = { "original", "fast" };
 
 static const RecompRuntimeUiItem k_rows[] = {
     { "aspect", "Display", "Widescreen", "How much of each level you see.",
       RECOMP_RUNTIME_UI_CHOICE, 0, 3, 1, k_aspects, 4, NULL },
     { "frame-rate", "Display", "Smooth motion", "Extra images between the game's own 60 per second.",
       RECOMP_RUNTIME_UI_CHOICE, 0, 5, 1, k_rates, 6, NULL },
+    { "disc-speed", "System", "Disc speed", "A faster drive shortens loading. Music and videos keep their speed.",
+      RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, k_discs, 2, NULL },
 };
 static const struct Choice { const char *option; const char *const *values; int count; } k_choices[] = {
     { "aspect", k_aspect_values, 4 },
     { "frame-rate", k_rate_values, 6 },
+    { "disc-speed", k_disc_values, 2 },
 };
-static atomic_int s_value[2], s_ready;
+enum { ROWS = 3 };
+static atomic_int s_value[ROWS], s_ready;
 
 static int row_of(const char *key) {
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < ROWS; ++i)
         if (!strcmp(k_choices[i].option, key)) return i;
     return -1;
 }
@@ -55,7 +61,7 @@ static int row_set(const struct PsxMenuHost *host, const char *key, int value) {
 
 static int row_enabled(const char *key) { (void)key; return atomic_load(&s_ready); }
 
-static const RecompUiPsxMenuTitle k_menu = { "Settings", k_rows, 2, row_get, row_set, row_enabled };
+static const RecompUiPsxMenuTitle k_menu = { "Settings", k_rows, ROWS, row_get, row_set, row_enabled };
 
 void rv_menu_register(void) {
     recomp_ui_psx_menu_set_title(&k_menu);

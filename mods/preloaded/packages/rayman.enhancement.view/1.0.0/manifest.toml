@@ -74,6 +74,23 @@ label = "120"
 value = "off"
 label = "Off (original 60)"
 
+[[option]]
+feature = "view"
+id = "disc-speed"
+label = "Disc speed"
+description = "A faster drive shortens loading. Music and videos keep their speed."
+group = "Display"
+type = "choice"
+default = "fast"
+
+[[option.choice]]
+value = "fast"
+label = "Fast"
+
+[[option.choice]]
+value = "original"
+label = "Original"
+
 [[plugin]]
 feature = "view"
 id = "rayman.view"

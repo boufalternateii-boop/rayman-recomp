@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 /* ---- Guest globals ---- */
+#define RM_FAST_DISC 8u            /* times the speed of the original drive */
 #define RM_VSYNC_COUNT 0x801CF2CCu /* PsyQ VSync count */
 #define RM_CURRENT_DISPLAY 0x801CEE7Cu
 #define RM_DISPLAYS        0x801E6520u

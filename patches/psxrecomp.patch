@@ -460,7 +460,7 @@ index 671d76a..f5ce377 100644
  }
  #endif
 diff --git a/runtime/include/present_thread.h b/runtime/include/present_thread.h
-index ca8dc0f..1ec47f5 100644
+index ca8dc0f..5fb2c8c 100644
 --- a/runtime/include/present_thread.h
 +++ b/runtime/include/present_thread.h
 @@ -29,7 +29,7 @@
@@ -472,7 +472,7 @@ index ca8dc0f..1ec47f5 100644
  
  /* Present thread: make the present context current (current != 0, return 0 on
   * failure: pt_start then fails) or release it (current == 0). */
-@@ -76,6 +76,10 @@ int  pt_submit(void *ready, void **next_done, uint64_t *wait_ns);
+@@ -76,6 +76,13 @@ int  pt_submit(void *ready, void **next_done, uint64_t *wait_ns);
   * it is always presented, at at_ns or later. */
  int  pt_submit_at(void *ready, void **next_done, uint64_t *wait_ns,
                    uint64_t at_ns, uint64_t expire_ns);
@@ -480,6 +480,9 @@ index ca8dc0f..1ec47f5 100644
 + * later than itself, and optional images may queue behind one another. 0: any
 + * newer submission supersedes it, and it is only accepted into an empty queue. */
 +void pt_set_time_order(int on);
++/* 1: after a stall, go on with the newest native image that is due instead of
++ * showing every queued one late. Off by default: all are shown in order. */
++void pt_set_catch_up(int on);
  /* Producer: wait until nothing is queued or presenting. */
  void pt_drain(void);
  
@@ -607,7 +610,7 @@ index 20930f8..0f454bb 100644
                   (unsigned)h.codegen_hash,
                   (unsigned)PSX_OVERLAY_CODEGEN_HASH);
 diff --git a/runtime/src/debug_server.c b/runtime/src/debug_server.c
-index c7c69f7..4b90853 100644
+index c7c69f7..1af6d54 100644
 --- a/runtime/src/debug_server.c
 +++ b/runtime/src/debug_server.c
 @@ -8799,7 +8799,8 @@ extern int sio_get_pad_mode_locked(int slot);
@@ -649,7 +652,17 @@ index c7c69f7..4b90853 100644
  static void handle_perf(int id, const char *json) {
      char buf[512];
      psx_video_telemetry_cadence_json(json_get_int(json, "window_ms", 0), json_get_int(json, "reset", 0),
-@@ -18013,6 +18036,7 @@ static const CmdEntry s_commands[] = {
+@@ -15951,6 +15974,9 @@ static void handle_cd_reinsert(int id, const char *json)
+  * call is a pure query. */
+ static void handle_cdrom_instant_rate(int id, const char *json)
+ {
++    extern void cdrom_set_speed(int divisor);
++    const int divisor = json_get_int(json, "divisor", -1);   /* 0 instant, 1 authentic, more: that many times faster */
++    if (divisor >= 0) cdrom_set_speed(divisor);
+     int n = json_get_int(json, "n", 0);
+     if (n > 0) cdrom_set_instant_rate(n);
+     send_fmt("{\"id\":%d,\"ok\":true,\"instant_max_per_frame\":%d}\n",
+@@ -18013,6 +18039,7 @@ static const CmdEntry s_commands[] = {
      { "pacer_stats",       handle_pacer_stats },
      { "present_latency",   handle_present_latency },
      { "vblank_lock",       handle_vblank_lock },
@@ -658,7 +671,7 @@ index c7c69f7..4b90853 100644
      { "fmv_hd",            handle_fmv_hd },
      { "window_size",       handle_window_size },
 diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
-index ac16272..d7abdcb 100644
+index ac16272..7982357 100644
 --- a/runtime/src/gpu_gl_renderer.c
 +++ b/runtime/src/gpu_gl_renderer.c
 @@ -526,7 +526,7 @@ enum {
@@ -810,7 +823,15 @@ index ac16272..d7abdcb 100644
      return done;
  }
  
-@@ -10099,18 +10144,71 @@ static uint64_t native_present_at(uint64_t deadline, uint64_t now) {
+@@ -10019,6 +10064,7 @@ static int pt_begin(void) {
+     memset(s_pts_fbo, 0, sizeof s_pts_fbo);
+     memset(s_ptp_fbo, 0, sizeof s_ptp_fbo);
+     PtConfig c = { s_pt_slots, pt_cb_ctx, pt_cb_present, pt_cb_dispose, NULL };
++    pt_set_catch_up(1);
+     if (!pt_start(&c)) {
+         fprintf(stdout, "psxrecomp: present thread: start failed; swaps stay on the render thread\n");
+         SDL_GL_DeleteContext(s_pt_ctx);
+@@ -10099,18 +10145,71 @@ static uint64_t native_present_at(uint64_t deadline, uint64_t now) {
      return at > now ? at : 0;
  }
  
@@ -883,7 +904,7 @@ index ac16272..d7abdcb 100644
          if (PRESENT_DIAGNOSTICS) {
              slow_attribute(d, now);
              PresentLat *sample = &s_plat[i % PLAT_N];
-@@ -10122,6 +10220,12 @@ static void gl_present_swap(void) {
+@@ -10122,6 +10221,12 @@ static void gl_present_swap(void) {
              atomic_store(&s_plat_n, i + 1);
          }
          s_present_deadline_replay = 0;    /* one native image per present */
@@ -896,7 +917,7 @@ index ac16272..d7abdcb 100644
      }
      gl_present_swap_at(at, 0);
  }
-@@ -10147,8 +10251,83 @@ int gl_renderer_present_thread_json(char *out, size_t cap) {
+@@ -10147,8 +10252,83 @@ int gl_renderer_present_thread_json(char *out, size_t cap) {
  static void gl_swap_now(int generated);
  
  
@@ -980,7 +1001,7 @@ index ac16272..d7abdcb 100644
      openxr_present_native(); /* Copy guest content before host-only overlays. */
      s_native_surface_pending=0; /* Hold-last/resim cannot reuse a native source. */
  #ifndef PSX_NO_DEBUG_TOOLS
-@@ -10187,7 +10366,9 @@ static void gl_swap_with_osd(void) {
+@@ -10187,7 +10367,9 @@ static void gl_swap_with_osd(void) {
                  int vy = (wh > dh) ? ((wh - dh) / 2) : margin;
                  gl_draw_osd_image(px, ow, oh, dw, dh, vx, vy, ww, wh);
              }
@@ -991,7 +1012,7 @@ index ac16272..d7abdcb 100644
                  float slide = ov_rewind_slide();
                  int dw = ww;
                  int dh = (wh * oh) / 480;
-@@ -10384,7 +10565,8 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
+@@ -10384,7 +10566,8 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
                                  int apply_gamma, int src_scale) {
      float u0, v0, u1, v1;
      int area = 0;
@@ -1001,7 +1022,7 @@ index ac16272..d7abdcb 100644
          float rx = (float)(w * src_scale) / (float)lw;
          float ry = (float)(h * src_scale) / (float)lh;
          area = (rx > PRESENT_AREA_MIN_RATIO || ry > PRESENT_AREA_MIN_RATIO);
-@@ -11791,6 +11973,8 @@ typedef struct RthOvHdr {
+@@ -11791,6 +11974,8 @@ typedef struct RthOvHdr {
      uint64_t present_deadline, record_ns;
      int32_t needs_present, has, w[OVERLAY_COUNT], h[OVERLAY_COUNT];
      float   slide;
@@ -1010,7 +1031,7 @@ index ac16272..d7abdcb 100644
      int32_t args[8], nargs;
  } RthOvHdr;
  
-@@ -11813,6 +11997,8 @@ static int rth_record_present(uint16_t op, int n, const int32_t *v) {
+@@ -11813,6 +11998,8 @@ static int rth_record_present(uint16_t op, int n, const int32_t *v) {
          }
      }
      hd.slide = psx_rewind_slide();
@@ -1019,7 +1040,7 @@ index ac16272..d7abdcb 100644
      hd.nargs = n;
      for (int i = 0; i < n && i < 8; i++) hd.args[i] = v[i];
      size_t bytes = sizeof hd;
-@@ -11866,6 +12052,8 @@ static void rth_present_payload(uint16_t op, const uint8_t *p) {
+@@ -11866,6 +12053,8 @@ static void rth_present_payload(uint16_t op, const uint8_t *p) {
      s_rth_ov.valid = 1;
      s_rth_ov.needs_present = hd.needs_present;
      s_rth_ov.slide = hd.slide;
@@ -1028,7 +1049,7 @@ index ac16272..d7abdcb 100644
      for (int i = 0; i < OVERLAY_COUNT; i++)
          if (hd.has & (1 << i)) {
              s_rth_ov.px[i] = (const uint32_t *)q;
-@@ -12416,6 +12604,7 @@ static void gl_rth_exec_inner(void *user, const RtCmd *c, const void *payload) {
+@@ -12416,6 +12605,7 @@ static void gl_rth_exec_inner(void *user, const RtCmd *c, const void *payload) {
      case RTH_PRESENTATION_CAPTURE: presentation_gpu_capture_record(payload);break;
      case RTH_SEMI:      glb_set_semi_transparency(v[0], v[1]); break;
      case RTH_DITHER:    glb_set_dither(v[0]); break;
@@ -1070,7 +1091,7 @@ index ee6a2d4..b9ac834 100644
 +double psx_host_monitor_hz(void *hwnd) { (void)hwnd; return 0.0; }
 +#endif
 diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
-index bed0f49..bf8d113 100644
+index bed0f49..5807c76 100644
 --- a/runtime/src/main.cpp
 +++ b/runtime/src/main.cpp
 @@ -38,6 +38,7 @@
@@ -1127,7 +1148,56 @@ index bed0f49..bf8d113 100644
      return hotkey_shortcut_down(PSX_ASSIST_BIND_REWIND, g_hotkey_pad_rewind);
  }
  
-@@ -9921,9 +9937,41 @@ static void rewind_poll_nav(uint32_t now_ms) {
+@@ -9886,6 +9902,48 @@ static void fast_forward_toggle_poll_buttons(void) {
+     was_down = down;
+ }
+ 
++/* The game needs a few milliseconds of every sixtieth of a second, but needs
++ * them on time. At normal priority a PC busy with other work gave it 35 frames
++ * a second instead of 60, with whole seconds of none. It goes one step above
++ * normal while its window is in front, and only as long as it stays modest: a
++ * game that has fallen behind runs flat out on several threads, and must not
++ * push the rest of the PC aside. PSX_RAISE_PRIORITY=0 never, =1 also without
++ * the window in front. Called once per frame. */
++static void priority_tick(uint32_t now_ms) {
++#ifdef _WIN32
++    static int mode = -1;
++    static uint32_t last_ms, calm_until;
++    static uint64_t last_cpu;
++    static int raised, heavy;
++    if (mode < 0) {
++        const char *e = std::getenv("PSX_RAISE_PRIORITY");
++        mode = !e || !*e ? 2 : *e == '0' ? 0 : 1;
++    }
++    if (!mode || (last_ms && now_ms - last_ms < 1000u)) return;
++    FILETIME created, ended, kernel, user;
++    if (!GetProcessTimes(GetCurrentProcess(), &created, &ended, &kernel, &user)) return;
++    const auto ticks = [](const FILETIME &f) { return (uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime; };
++    const uint64_t cpu = ticks(kernel) + ticks(user);              /* 100 ns */
++    if (last_ms) {
++        const double cores = (double)(cpu - last_cpu) / 1e4 / (double)(now_ms - last_ms);
++        const double most = std::max(1.25, std::min(3.0, SDL_GetNumLogicalCPUCores() * 0.4));
++        heavy = cores > most ? heavy + 1 : 0;
++        if (heavy >= 3) { calm_until = now_ms + 10000u; heavy = 0; }
++    }
++    last_ms = now_ms ? now_ms : 1u;
++    last_cpu = cpu;
++    const bool front = mode == 1 || (sdl_window && (SDL_GetWindowFlags(sdl_window) & SDL_WINDOW_INPUT_FOCUS));
++    const int want = front && (int32_t)(now_ms - calm_until) >= 0;
++    if (want != raised && SetPriorityClass(GetCurrentProcess(), want ? ABOVE_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS)) {
++        raised = want;
++        if (calm_until && !want && front)
++            std::fprintf(stdout, "psxrecomp: normal priority for a while (the game is using a lot of the processor)\n");
++    }
++#else
++    (void)now_ms;
++#endif
++}
++
+ static void rewind_poll_nav(uint32_t now_ms) {
+     const Uint8 *keys = SDL_GetKeyboardState(NULL);
+     /* Without input focus the direct keys read as released, so a key latched
+@@ -9921,9 +9979,41 @@ static void rewind_poll_nav(uint32_t now_ms) {
      const int lx = p1_host_axis_value(nullptr, SDL_CONTROLLER_AXIS_LEFTX);
      if (lx < -16000) left = 1;
      if (lx > 16000) right = 1;
@@ -1169,7 +1239,7 @@ index bed0f49..bf8d113 100644
  static void rewind_pause_present(void) {
      psx_rewind_present_tick((uint32_t)SDL_GetTicks());
  #ifndef PSX_SDL_NO_RENDER
-@@ -10210,13 +10258,9 @@ static void rewind_host_pause_loop(void) {
+@@ -10210,13 +10300,9 @@ static void rewind_host_pause_loop(void) {
      psx_local_mouse_reset();
      freeze_heartbeat_set_paused(1);
      while (psx_rewind_is_open()) {
@@ -1185,7 +1255,7 @@ index bed0f49..bf8d113 100644
          if (g_headless) {
              rewind_poll_nav((uint32_t)SDL_GetTicks());
              starvation_watchdog_heartbeat();
-@@ -10249,6 +10293,7 @@ static void rewind_host_pause_loop(void) {
+@@ -10249,6 +10335,7 @@ static void rewind_host_pause_loop(void) {
                  const int repeat = ev.key.repeat ? 1 : 0;
  #endif
                  if (!repeat &&
@@ -1193,7 +1263,7 @@ index bed0f49..bf8d113 100644
                      host_keymap_match_event(HOST_KEYMAP_REWIND, (int)key,
                                              (int)scancode, (int)mod)) {
                      psx_rewind_toggle();
-@@ -10256,6 +10301,7 @@ static void rewind_host_pause_loop(void) {
+@@ -10256,6 +10343,7 @@ static void rewind_host_pause_loop(void) {
              }
          }
          rewind_poll_nav((uint32_t)SDL_GetTicks());
@@ -1201,7 +1271,7 @@ index bed0f49..bf8d113 100644
          rewind_pause_present();
          starvation_watchdog_heartbeat();
          SDL_Delay(8);
-@@ -10407,11 +10453,9 @@ static void savestate_menu_host_pause_loop(void) {
+@@ -10407,11 +10495,9 @@ static void savestate_menu_host_pause_loop(void) {
      psx_local_mouse_reset();
      freeze_heartbeat_set_paused(1);
      while (savestate_menu_is_open()) {
@@ -1215,11 +1285,19 @@ index bed0f49..bf8d113 100644
          SDL_Event ev;
          while (SDL_PollEvent(&ev)) {
              (void)psx_local_mouse_event(ev);
+@@ -11592,6 +11678,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+         fast_forward_toggle_poll_buttons();
+         psx_rewind_note_frame();
+         psx_rewind_present_tick((uint32_t)SDL_GetTicks());
++        priority_tick((uint32_t)SDL_GetTicks());
+         mouse_capture_sync();
+         if (psx_runtime_menu_is_open()) runtime_menu_host_loop();
+         if (savestate_menu_is_open())
 diff --git a/runtime/src/present_thread.c b/runtime/src/present_thread.c
-index 06ed53c..9c80bc9 100644
+index 06ed53c..54634bd 100644
 --- a/runtime/src/present_thread.c
 +++ b/runtime/src/present_thread.c
-@@ -86,6 +86,16 @@ static struct {
+@@ -86,6 +86,32 @@ static struct {
  } P;
  static int s_pt_inited = 0;
  
@@ -1233,10 +1311,26 @@ index 06ed53c..9c80bc9 100644
 +    return !s_time_order || P.at[P.queue[P.q_head]] <= at;
 +}
 +
++/* Mutex held. Swaps can stall for a while (a busy compositor). Everything
++ * queued meanwhile used to be shown afterwards one by one, each later than the
++ * last: the picture ran most of a second behind the game. An image is left out
++ * when a native one queued after it is due already. */
++static int s_catch_up;
++void pt_set_catch_up(int on) { s_catch_up = on != 0; }
++static int overtaken(void) {
++    if (!s_catch_up || !P.q_len) return 0;
++    const uint64_t t = now_ns();
++    for (int i = 0; i < P.q_len; ++i) {
++        const int s = P.queue[(P.q_head + i) % PT_MAX_SLOTS];
++        if (!P.expire[s] && P.at[s] <= t) return 1;
++    }
++    return 0;
++}
++
  static void *present_loop(void) {
      int ok = P.cfg.ctx(P.cfg.user, 1);
      mtx_lock(&P.mtx);
-@@ -111,7 +121,7 @@ static void *present_loop(void) {
+@@ -111,7 +137,7 @@ static void *present_loop(void) {
           * without an expiry is always presented. */
          int skip = 0;
          while (at && !P.stop) {
@@ -1245,7 +1339,7 @@ index 06ed53c..9c80bc9 100644
              const uint64_t t = now_ns();
              if (t >= at) break;
              const uint64_t left = at - t;
-@@ -124,7 +134,7 @@ static void *present_loop(void) {
+@@ -124,10 +150,11 @@ static void *present_loop(void) {
              }
              while (now_ns() < at) {}      /* final stretch: spin */
              mtx_lock(&P.mtx);
@@ -1254,7 +1348,11 @@ index 06ed53c..9c80bc9 100644
              break;
          }
          if (!skip && expire && now_ns() >= expire) skip = 1;
-@@ -246,7 +256,7 @@ int pt_optional_room(void) {
++        if (!skip && !P.stop && overtaken()) skip = 1;
+         if (skip) {
+             P.st.skipped++;
+             if (ready && P.cfg.dispose) P.cfg.dispose(P.cfg.user, ready);
+@@ -246,7 +273,7 @@ int pt_optional_room(void) {
          free_count += P.state[i] == S_FREE;
          presenting |= P.state[i] == S_PRESENTING;
      }
@@ -1883,7 +1981,7 @@ index 1b2a2a1..f3dc523 100644
      check(!psx_idle_skip_watches(0x80099990u), "an edge outside any audited loop is not watched");
      check(psx_idle_skip_watches(0x80012340u), "the listed site of that run is watched");
 diff --git a/runtime/tests/test_present_thread.c b/runtime/tests/test_present_thread.c
-index 0c80b2a..5208641 100644
+index 0c80b2a..1e3678d 100644
 --- a/runtime/tests/test_present_thread.c
 +++ b/runtime/tests/test_present_thread.c
 @@ -171,6 +171,19 @@ static void run_timed(void) {
@@ -1906,6 +2004,42 @@ index 0c80b2a..5208641 100644
      check(atomic_load(&last_present_ns) >= at, "timed: held native image waited for its time");
      PtStats st;
      pt_get_stats(&st);
+@@ -178,9 +191,35 @@ static void run_timed(void) {
+     pt_stop();
+ }
+ 
++/* A stalled display: what piled up is left out but for the newest. */
++static void run_catch_up(void) {
++    for (int on = 0; on < 2; ++on) {
++        reset();
++        pt_set_catch_up(on);
++        present_us = 40000;
++        PtConfig c = cfg(5);
++        check(pt_start(&c), "catch up: start");
++        void *d = NULL;
++        atomic_store(&slot_busy[pt_current()], 1);
++        (void)pt_submit((void *)(uintptr_t)1, &d, NULL);
++        sleep_us(8000);                       /* image 1 is being shown, slowly */
++        for (int f = 2; f <= 4; ++f) {
++            atomic_store(&slot_busy[pt_current()], 1);
++            (void)pt_submit_at((void *)(uintptr_t)f, &d, NULL, f == 3 ? mono_ns() : 0, 0);
++        }
++        pt_drain();
++        if (on) check(atomic_load(&n_presented) == 2 && presented[0] == 1 && presented[1] == 4, "catch up: goes on with the newest");
++        else check(atomic_load(&n_presented) == 4 && presented[1] == 2 && presented[3] == 4, "catch up off: every image in order");
++        pt_stop();
++    }
++    pt_set_catch_up(0);
++    present_us = 0;
++}
++
+ int main(void) {
+     srand(7);
+     run_timed();
++    run_catch_up();
+     run(3, 0, 0);
+     run(3, 1500, 1);
+     run(2, 800, 1);
 diff --git a/runtime/tests/test_turbo_loads_gate.c b/runtime/tests/test_turbo_loads_gate.c
 index 9ef1883..d7e55e1 100644
 --- a/runtime/tests/test_turbo_loads_gate.c

@@ -3,7 +3,7 @@
 //   RaymanRecomp.exe --prepare --game=<.cue> [--data <folder>] [--jobs N]
 //   RaymanRecomp.exe --warm                             read the tools into memory; the build window does this when it opens
 //   RaymanRecomp.exe --look <folder> --game=<.cue>     only make the menus' logo, cover and letters
-//   RaymanRecomp.exe --play [--game=<.cue>] [--data <folder>]
+//   RaymanRecomp.exe --play [--game=<.cue>] [--data <folder>] [--menu]   --menu: the game's own launcher comes first
 // --prepare opens no window and prints "progress 0.4 Text" lines (docs of RecompLauncher, `prepare`).
 #include "look.h"
 #include <windows.h>
@@ -165,6 +165,104 @@ static bool look(const fs::path &disc, const fs::path &assets) {
     try { return make_look([&](const char *p) { return read_file(disc, p); }, assets); } catch (...) { return false; }
 }
 
+// ---- Settings ----
+// RecompLauncher edits plain key files. The game keeps the choices of its own view in mods/state.toml, which has tables
+// of a kind the launcher cannot reach, so they are passed on through options.ini, both ways: what changed since the last
+// start wins, and what is changed in the game shows up in the launcher.
+struct Option { const char *ini, *state, *standard; std::vector<const char *> values; };
+static const Option kOptions[] = {
+    {"widescreen", "aspect", "adaptive", {"adaptive", "16:9", "21:9", "4:3"}},
+    {"smooth_motion", "frame-rate", "display", {"display", "120", "144", "165", "240", "off"}},
+    {"disc_speed", "disc-speed", "fast", {"fast", "original"}},
+};
+static string trim(string s) {
+    const auto space = [](char c) { return (unsigned char)c <= ' '; };
+    while (!s.empty() && space(s.back())) s.pop_back();
+    size_t i = 0; while (i < s.size() && space(s[i])) ++i;
+    return s.substr(i);
+}
+// The value of `key` in a file of "key = value" lines, and where it stands. Quotes are left out.
+static string find_value(const string &text, const string &key, size_t *at = nullptr, size_t *length = nullptr) {
+    for (size_t i = 0; i < text.size();) {
+        size_t e = text.find('\n', i); if (e == string::npos) e = text.size();
+        const size_t q = text.find('=', i);
+        if (q < e && trim(text.substr(i, q - i)) == key) {
+            const string v = trim(text.substr(q + 1, e - q - 1)); const size_t p = v.empty() ? q + 1 : text.find(v, q + 1);
+            if (at) *at = p;
+            if (length) *length = v.size();
+            return v.size() > 1 && v.front() == '"' && v.back() == '"' ? v.substr(1, v.size() - 2) : v;
+        }
+        i = e + 1;
+    }
+    return {};
+}
+static void set_value(string &text, const string &key, const string &value, bool quoted) {
+    size_t at = string::npos, n = 0; find_value(text, key, &at, &n); const string v = quoted ? "\"" + value + "\"" : value;
+    if (at != string::npos) { text.replace(at, n, n ? v : " " + v); return; }
+    if (!text.empty() && text.back() != '\n') text += '\n';
+    text += key + " = " + v + "\n";
+}
+// Keys have many spellings. The game wants SDL's ("Left Shift", "Return"); a name it does not know would be a dead key.
+static string key_name(const string &given) {
+    static const char *const kNames[][8] = {
+        {"Return", "enter"}, {"Escape", "esc"}, {"Space", "spacebar"}, {"Backspace"}, {"Tab"}, {"None", "unbound"},
+        {"Up", "arrowup", "uparrow"}, {"Down", "arrowdown", "downarrow"}, {"Left", "arrowleft", "leftarrow"}, {"Right", "arrowright", "rightarrow"},
+        {"Left Shift", "shiftleft", "lshift", "shift"}, {"Right Shift", "shiftright", "rshift"},
+        {"Left Ctrl", "ctrlleft", "lctrl", "leftcontrol", "controlleft", "lcontrol", "ctrl"}, {"Right Ctrl", "ctrlright", "rctrl", "rightcontrol", "controlright", "rcontrol"},
+        {"Left Alt", "altleft", "lalt", "alt"}, {"Right Alt", "altright", "ralt", "altgr"},
+        {"Insert", "ins"}, {"Delete", "del"}, {"Home"}, {"End"}, {"PageUp", "pgup"}, {"PageDown", "pgdn", "pgdown"}, {"CapsLock"},
+        {"Mouse1", "mouseleft", "leftmouse", "lmb", "leftclick"}, {"Mouse3", "mouseright", "rightmouse", "rmb", "rightclick"}, {"Mouse2", "mousemiddle", "middlemouse", "mmb", "middleclick"},
+    };
+    const auto plain = [](const string &a) { string r; for (char c : a) if (c != ' ' && c != '_' && c != '-') r += (char)tolower((unsigned char)c); return r; };
+    string k = plain(given);
+    if (k.size() == 4 && !k.compare(0, 3, "key")) k = k.substr(3);                 // KeyA
+    if (k.size() == 6 && !k.compare(0, 5, "digit")) k = k.substr(5);               // Digit1
+    if (k.size() == 1) return string(1, (char)toupper((unsigned char)k[0]));
+    for (auto &row : kNames) for (const char *n : row) if (n && plain(n) == k) return row[0];
+    return given;
+}
+static void tidy_keys(const fs::path &file) {
+    const string was = slurp(file); string now; bool ours = false;
+    for (size_t i = 0; i < was.size();) {
+        size_t e = was.find('\n', i); e = e == string::npos ? was.size() : e + 1; string line = was.substr(i, e - i); i = e; const string l = trim(line);
+        if (!l.empty() && l[0] == '[') ours = l == "[player1]";
+        const size_t q = line.find('=');
+        if (ours && q != string::npos && !l.empty() && l[0] != '#' && l[0] != ';') {
+            string keys, rest = trim(line.substr(q + 1)); bool changed = false;
+            for (size_t p = 0; p <= rest.size();) { size_t c = rest.find(',', p); if (c == string::npos) c = rest.size(); const string one = trim(rest.substr(p, c - p)), k = key_name(one); changed |= one != k; if (!k.empty()) keys += (keys.empty() ? "" : ", ") + k; p = c + 1; }
+            if (changed) line = line.substr(0, q + 1) + " " + keys + (line.find('\r') != string::npos ? "\r\n" : "\n");
+        }
+        now += line;
+    }
+    if (now != was) spit(file, now);
+}
+// The files RecompLauncher shows its settings from, before the game has run for the first time.
+static void first_files(const fs::path &game) {
+    std::error_code ec;
+    if (!fs::exists(game / L"keybinds.ini", ec))
+        spit(game / L"keybinds.ini", "# SDL key names. A second key may follow after a comma. Whatever is missing keeps its standard key.\n[player1]\nup = Up\ndown = Down\nleft = Left\nright = Right\ncross = X\ncircle = S\nsquare = Z\ntriangle = A\nl1 = Q\nr1 = W\nl2 = E\nr2 = R\nl3 = T\nr3 = Y\nstart = Return\nselect = Right Shift\n");
+}
+static void sync_options(const fs::path &game) {
+    const fs::path ini = game / L"options.ini", seen = game / L"options-seen.txt", state = game / L"mods" / L"state.toml";
+    string a = slurp(ini), b = slurp(state), last = slurp(seen); const string a0 = a, b0 = b, last0 = last;
+    if (b.empty()) b = "format_version = 2\n\n[[package]]\nid = \"rayman.enhancement.view\"\n\n[[feature]]\npackage_id = \"rayman.enhancement.view\"\nid = \"view\"\nenabled = true\n[feature.values]\naspect = \"adaptive\"\n";
+    if (find_value(b, "aspect").empty()) return;            // not the file this was written for: leave it alone
+    if (a.empty()) a = "[game]\n";
+    for (const Option &o : kOptions) {
+        const string wanted = find_value(a, o.ini); string now = find_value(b, o.state); if (now.empty()) now = o.standard;
+        const bool known = std::any_of(o.values.begin(), o.values.end(), [&](const char *v) { return wanted == v; });
+        if (known && wanted != find_value(last, o.ini) && wanted != now) {
+            now = wanted; size_t at = string::npos; find_value(b, o.state, &at);
+            if (at != string::npos) set_value(b, o.state, now, true);
+            else { find_value(b, "aspect", &at); b.insert(b.rfind('\n', at) + 1, string(o.state) + " = \"" + now + "\"\n"); }
+        }
+        set_value(a, o.ini, now, false); set_value(last, o.ini, now, false);
+    }
+    if (b != b0) spit(state, b);
+    if (a != a0) spit(ini, a);
+    if (last != last0) spit(seen, last);
+}
+
 // ---- Building ----
 static void remove_tree(const fs::path &p) { std::error_code ec; fs::remove_all(p, ec); }
 static int prepare(const fs::path &base, const fs::path &data, const fs::path &disc, int jobs) {
@@ -242,35 +340,38 @@ static int prepare(const fs::path &base, const fs::path &data, const fs::path &d
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION u{}; QueryInformationJobObject(g_job, JobObjectBasicAccountingInformation, &u, sizeof u, 0);
         say("processor time " + std::to_string((u.TotalUserTime.QuadPart + u.TotalKernelTime.QuadPart) / 10000000.0) + " s, " + std::to_string(jobs) + " at a time");
     }
+    first_files(game); sync_options(game);
     remove_tree(work); spit(stamp, version); progress(1, "Done"); return 0;
 }
 
 // ---- Playing ----
-static int play(const fs::path &data, const fs::path &disc) {
+static int play(const fs::path &data, const fs::path &disc, bool menu) {
     const fs::path game = data / L"game", home = data / L"local"; std::error_code ec; fs::create_directories(home, ec);
     // Everything the game writes stays in this folder.
     SetEnvironmentVariableW(L"LOCALAPPDATA", home.c_str()); SetEnvironmentVariableW(L"APPDATA", home.c_str());
     // The engine would move its saves and settings out of the game's folder for this; recomplauncher.json names that folder.
     SetEnvironmentVariableW(L"RECOMPLAUNCHER_DATA", 0); SetEnvironmentVariableW(L"RECOMP_DATA_DIR", 0);
+    if (fs::exists(game / L"Rayman.exe", ec)) { first_files(game); sync_options(game); tidy_keys(game / L"keybinds.ini"); }
     wstring c = L"\"" + (game / L"Rayman.exe").wstring() + L"\"";
-    if (!disc.empty()) {                        // straight into the game
+    if (!disc.empty() && menu) c += L" --disc \"" + disc.wstring() + L"\"";
+    else if (!disc.empty()) {                        // straight into the game
         c += L" --no-launcher --disc \"" + disc.wstring() + L"\"";
     }
     STARTUPINFOW si{}; si.cb = sizeof si; PROCESS_INFORMATION pi{};
     if (!CreateProcessW(0, c.data(), 0, 0, FALSE, 0, 0, game.c_str(), &si, &pi)) { say("The game has not been built yet."); return 20; }
-    WaitForSingleObject(pi.hProcess, INFINITE); DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code); return (int)code;
+    WaitForSingleObject(pi.hProcess, INFINITE); DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code); sync_options(game); return (int)code;
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int n = 0; wchar_t **a = CommandLineToArgvW(GetCommandLineW(), &n);
     wchar_t self[32768]; GetModuleFileNameW(0, self, 32768); const fs::path base = fs::path(self).parent_path();
-    fs::path data, disc, picture; bool make = false, go = false, args_warm = false; int jobs = 0;
+    fs::path data, disc, picture; bool make = false, go = false, menu = false, args_warm = false; int jobs = 0;
     wchar_t env[32768]; if (const DWORD k = GetEnvironmentVariableW(L"RECOMPLAUNCHER_DATA", env, 32768); k && k < 32768) data = env;
     for (int i = 1; i < n; ++i) {
         const wstring x = a[i]; auto value = [&](const wchar_t *name, wstring &to) {
             const wstring k = name; if (x == k && i + 1 < n) { to = a[++i]; return true; } if (x.rfind(k + L"=", 0) == 0) { to = x.substr(k.size() + 1); return true; } return false; };
         wstring v;
-        if (x == L"--prepare") make = true; else if (x == L"--warm") args_warm = true; else if (x == L"--play") go = true;
+        if (x == L"--prepare") make = true; else if (x == L"--warm") args_warm = true; else if (x == L"--play") go = true; else if (x == L"--menu") menu = true;
         else if (value(L"--look", v)) picture = v; else if (value(L"--game", v)) disc = v; else if (value(L"--data", v)) data = v; else if (value(L"--jobs", v)) jobs = _wtoi(v.c_str());
     }
     if (data.empty()) data = base; else data = fs::absolute(data);
@@ -282,7 +383,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         SetInformationJobObject(g_job, JobObjectExtendedLimitInformation, &l, sizeof l); AssignProcessToJobObject(g_job, GetCurrentProcess());
         try { return prepare(base, data, disc, jobs); } catch (const Stop &s) { return s.code; } catch (const std::exception &e) { say(e.what()); return 1; }
     }
-    if (go) return play(data, disc);
+    if (go) return play(data, disc, menu);
     const wstring c = L"-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" + (base / L"launcher.ps1").wstring() + L"\"";
     return (INT_PTR)ShellExecuteW(0, L"open", L"powershell.exe", c.c_str(), base.c_str(), SW_HIDE) > 32 ? 0 : 1;
 }

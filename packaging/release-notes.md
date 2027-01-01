@@ -1,14 +1,10 @@
-**The Raymany menus are back, Rewind now looks like rewinding a film, and motion, loading and sound are fixed.**
+**Smoother motion on busy PCs, a faster disc, and settings in RecompLauncher.**
 
-- **Menus:** the gold logo, the light rays and the game's own lettering are back, in the launcher and in the in-game menu. They are made on your PC from your own disc, so nothing of the game is in this download.
-- **Rewind:** hold F8 (or Select + right stick click) and the level runs backwards like a tape. Let go and you play on from there. A short press pauses the tape: left and right wind it, X plays, O goes back. Rewind is off until you switch it on in Settings, because it needs some extra memory.
-- **Smooth motion:** pictures no longer jump back to an older one, parts of characters no longer swap places between two pictures, and a fast monitor is recognised even when Windows first reports it as 60 Hz.
-- **Loading:** levels load as fast as your PC can, instead of at the speed of a 1995 CD drive.
-- **Ubi Soft logo:** its sound no longer breaks up.
-- **End of a stage:** the picture no longer jumps to a cropped 4:3 view just before it goes dark.
-- The game waits without using the processor, which helps slow PCs most.
+- **Smooth motion:** when other programs kept the PC busy, the game did not get its turn in time and fell far below 60 frames a second. While you play it now goes one step ahead of other programs, and steps back if it ever uses too much of the processor. After a hitch it continues with the newest picture instead of showing old ones late.
+- **Loading:** the game is no longer fast-forwarded. Instead the disc drive itself is eight times as fast: a level loads in about a third of a second, and music, videos and everything else keep their speed. *Disc speed* in the in-game menu brings the original drive back.
+- **RecompLauncher:** the game's page has settings for the screen, widescreen, smooth motion, volume, loading, Rewind and the keyboard. Widescreen, smooth motion and disc speed stay the same in the launcher and in the game, wherever you change them.
 
-1. Download **RaymanRecomp-v0.4.0-Windows-x64.zip** below and unpack it. (Not "Source code".)
+1. Download **RaymanRecomp-v0.5.0-Windows-x64.zip** below and unpack it. (Not "Source code".)
 2. Double-click `RaymanRecomp.exe`.
 3. Choose the `.cue` file of your own Rayman (USA) disc and press **Build**.
 4. Press **Play**.
